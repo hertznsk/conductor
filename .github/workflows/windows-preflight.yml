@@ -67,7 +67,13 @@ jobs:
         id: reporting_setup
         if: matrix.check == 'Test' && steps.source.outputs.diagnostic != 'true'
         continue-on-error: true
-        run: ./diagnostics/windows/f3_bootstrap.ps1 -Phase Prepare
+        env:
+          WINDOWS_PROFILE: ${{ steps.source.outputs.profile }}
+        run: |
+          ./diagnostics/windows/f3_bootstrap.ps1 -Phase Prepare
+          if ($env:WINDOWS_PROFILE -eq 'true') {
+            Copy-Item './diagnostics/windows/pytest_profile.py' "$env:RUNNER_TEMP/pytest_profile.py"
+          }
 
       - name: Check out diagnostic service scripts
         if: matrix.check == 'Test' && steps.source.outputs.diagnostic == 'true'
@@ -120,11 +126,17 @@ jobs:
         shell: pwsh
         # The optional observer never substitutes its own result for pytest's exit.
         run: |
-          $profileArgs = @()
+          $pytestArgs = @(
+            '-p', 'no:cacheprovider', '-n', '2', '--dist', 'loadfile', '-v', '--tb=short',
+            '--cov=src/conductor', '--cov-report=xml', '--cov-report=term-missing',
+            '-m', 'not real_api and not install_scripts and not performance and not docker_integration'
+          )
           if ($env:WINDOWS_PROFILE -eq 'true') {
             $profileArgs = @("--junitxml=$env:RUNNER_TEMP/windows-pytest-profile.xml", '--durations=50')
+            uv run python -P "$env:RUNNER_TEMP/pytest_profile.py" @pytestArgs @profileArgs
+          } else {
+            uv run pytest @pytestArgs
           }
-          uv run pytest -p no:cacheprovider -n 2 --dist loadfile -v --tb=short --cov=src/conductor --cov-report=xml --cov-report=term-missing -m "not real_api and not install_scripts and not performance and not docker_integration" @profileArgs
           exit $LASTEXITCODE
         env:
           WINDOWS_PROFILE: ${{ steps.source.outputs.profile }}
