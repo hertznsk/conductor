@@ -34,6 +34,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    if config.rootpath != Path.cwd() or config.inipath != config.rootpath / "pyproject.toml":
+        raise pytest.UsageError("Windows partition must use the product checkout's pyproject.toml")
     split = config.getoption("windows_split")
     root = config.getoption("windows_evidence")
     if not isinstance(split, str) or not isinstance(root, Path):

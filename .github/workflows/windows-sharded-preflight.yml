@@ -85,7 +85,7 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP 'windows-suite'
           $head = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $head -ne $env:PRODUCT_SHA) { throw 'Wrong product SHA' }
-          uv run --locked --no-sync pytest -p no:cacheprovider -p windows_suite_partition -n 2 --dist loadfile -v --tb=short `
+          uv run --locked --no-sync pytest -c pyproject.toml -p no:cacheprovider -p windows_suite_partition -n 2 --dist loadfile -v --tb=short `
             --cov=src/conductor --cov-report= `
             -m "not real_api and not install_scripts and not performance and not docker_integration" `
             --windows-split "$env:SHARD" --windows-evidence "$dir"
@@ -208,7 +208,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $head -ne $env:PRODUCT_SHA) { throw 'Wrong product SHA' }
           uv run --locked --no-sync python -c "import shutil, sys, sysconfig; shutil.copy2(sys.argv[1], sysconfig.get_path('purelib'))" "$root/a/windows_suite_partition.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv run --locked --no-sync pytest -p no:cacheprovider -p windows_suite_partition -n 0 --collect-only -q `
+          uv run --locked --no-sync pytest -c pyproject.toml -p no:cacheprovider -p windows_suite_partition -n 0 --collect-only -q `
             --cov=src/conductor --cov-report= `
             -m "not real_api and not install_scripts and not performance and not docker_integration" `
             --windows-split reference --windows-evidence "$root/reference"
