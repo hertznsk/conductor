@@ -32,7 +32,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.source.outputs.candidate }}
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
 
       - name: Install uv
@@ -47,7 +47,7 @@ jobs:
           uv sync --locked --group dev --extra claude-agent-sdk --extra telemetry
           exit $LASTEXITCODE
 
-      - name: Compare both test modules in both orders on this VM
+      - name: Compare fixture-heavy and Fleet tests in both orders
         shell: pwsh
         env:
           CANDIDATE_SHA: ${{ steps.source.outputs.candidate }}
@@ -56,14 +56,15 @@ jobs:
         run: |
           $candidate = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $candidate -ne $env:CANDIDATE_SHA) { throw 'Wrong candidate' }
-          $baseline = git rev-parse 'HEAD^'
+          $baseline = git rev-parse 'HEAD^^'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $markup = 'tests/test_cli/test_markup_guards.py'
-          $native = 'tests/test_execution/test_local_windows_launch.py'
+          $fleet = 'tests/test_fleet/test_tui_new_run.py'
+          $rundir = 'tests/test_rundir_isolation.py'
           $delta = @(git diff --name-only $baseline $candidate)
-          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 2 -or
-              $delta -notcontains $markup -or $delta -notcontains $native) {
-            throw 'The benchmark pair must differ only in the two target test files.'
+          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 3 -or
+              $delta -notcontains 'tests/conftest.py' -or
+              $delta -notcontains $fleet -or $delta -notcontains $rundir) {
+            throw 'The benchmark pair must differ only in the fixture, its guard test and Fleet.'
           }
           $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/pytest-ab"
           $revs = @($baseline, $candidate, $candidate, $baseline)
@@ -76,7 +77,8 @@ jobs:
             uv run --locked --no-sync pytest -p no:cacheprovider -n 2 --dist loadfile -v --tb=short `
               --cov=src/conductor "--cov-report=xml:$prefix-coverage.xml" --cov-report=term-missing `
               -m "not real_api and not install_scripts and not performance and not docker_integration" `
-              "--junitxml=$prefix-junit.xml" "--basetemp=$prefix-tmp" $markup $native
+              "--junitxml=$prefix-junit.xml" "--basetemp=$prefix-tmp" `
+              'tests/test_config/test_claude_subscription_real_gate.py' $fleet $rundir
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if (-not (Test-Path -LiteralPath "$prefix-junit.xml" -PathType Leaf)) {
               throw "Missing JUnit report for round $i"
