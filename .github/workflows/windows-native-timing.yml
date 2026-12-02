@@ -1,0 +1,67 @@
+name: Windows native fixture timing
+run-name: Windows native fixture timing (${{ github.ref_name }})
+
+on:
+  push:
+    tags:
+      - 'windows-native-timing/*'
+
+permissions:
+  contents: read
+
+jobs:
+  timing:
+    if: github.repository == 'hertznsk/conductor'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Read exact product commit
+        id: source
+        shell: python
+        run: |
+          import os
+          import re
+
+          tag = re.fullmatch(r'windows-native-timing/([0-9a-f]{40})-[0-9]+', os.environ['GITHUB_REF_NAME'])
+          if tag is None:
+              raise SystemExit('Expected windows-native-timing/<SHA>-<digits>.')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'sha={tag[1]}\n')
+
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Materialize temporary timing script
+        run: Copy-Item './diagnostics/windows/native_fixture_timing.py' "$env:RUNNER_TEMP/native_fixture_timing.py"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: latest
+
+      - name: Install Windows test dependencies
+        run: |
+          uv python install 3.13
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv sync --locked --group dev --extra claude-agent-sdk --extra telemetry
+          exit $LASTEXITCODE
+
+      - name: Measure native fixture phases
+        env:
+          PRODUCT_SHA: ${{ steps.source.outputs.sha }}
+          ANTHROPIC_API_KEY: sk-ant-test-fake-key-for-mocking
+          COPILOT_SKIP_CLI_DOWNLOAD: '1'
+        run: |
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -ne $env:PRODUCT_SHA) { throw 'Wrong product SHA' }
+          uv run --locked --no-sync python -P "$env:RUNNER_TEMP/native_fixture_timing.py" `
+            -p no:cacheprovider -n 0 -q --cov=src/conductor --cov-report= `
+            -m "not real_api and not install_scripts and not performance and not docker_integration" `
+            tests/test_execution/test_local_windows_launch.py
+          exit $LASTEXITCODE
