@@ -768,7 +768,20 @@ class Sandbox:
             extra[lm.GATE_ENV] = "1"
         child = self.child_environment(extra)
         plugins = ["-p", "tripwires"] + (["-p", "seams"] if self.klass == "R" else [])
-        self.last_argv = [*plugins, "-p", "no:cacheprovider", *args]
+        # These inner runs are serial and do not request coverage. Keep entry-point
+        # autoload active so the tripwire still covers plugins discovered by pytest.
+        self.last_argv = [
+            *plugins,
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:pytest_cov",
+            "-p",
+            "no:xdist",
+            "-p",
+            "no:xdist.looponfail",
+            *args,
+        ]
         saved = dict(os.environ)
         os.environ.clear()
         os.environ.update(child)
