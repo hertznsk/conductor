@@ -1,10 +1,10 @@
-name: Windows Docker MCP phase timing
-run-name: Windows Docker MCP phase timing (${{ github.ref_name }})
+name: Windows MCP launch cwd phase timing
+run-name: Windows MCP launch cwd phase timing (${{ github.ref_name }})
 
 on:
   push:
     tags:
-      - 'windows-docker-mcp-timing/*'
+      - 'windows-mcp-cwd-timing/*'
 
 permissions:
   contents: read
@@ -22,9 +22,9 @@ jobs:
           import os
           import re
 
-          tag = re.fullmatch(r'windows-docker-mcp-timing/([0-9a-f]{40})-[0-9]+', os.environ['GITHUB_REF_NAME'])
+          tag = re.fullmatch(r'windows-mcp-cwd-timing/([0-9a-f]{40})-[0-9]+', os.environ['GITHUB_REF_NAME'])
           if tag is None:
-              raise SystemExit('Expected windows-docker-mcp-timing/<SHA>-<digits>.')
+              raise SystemExit('Expected windows-mcp-cwd-timing/<SHA>-<digits>.')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               output.write(f'sha={tag[1]}\n')
 
@@ -34,7 +34,7 @@ jobs:
           persist-credentials: false
 
       - name: Materialize temporary timing script
-        run: Copy-Item './diagnostics/windows/docker_mcp_timing.py' "$env:RUNNER_TEMP/docker_mcp_timing.py"
+        run: Copy-Item './diagnostics/windows/mcp_launch_cwd_timing.py' "$env:RUNNER_TEMP/mcp_launch_cwd_timing.py"
 
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -52,7 +52,7 @@ jobs:
           uv sync --locked --group dev --extra claude-agent-sdk --extra telemetry
           exit $LASTEXITCODE
 
-      - name: Measure Docker MCP phase boundaries
+      - name: Measure MCP launch cwd phase boundaries
         env:
           PRODUCT_SHA: ${{ steps.source.outputs.sha }}
           ANTHROPIC_API_KEY: sk-ant-test-fake-key-for-mocking
@@ -60,8 +60,8 @@ jobs:
         run: |
           $head = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $head -ne $env:PRODUCT_SHA) { throw 'Wrong product SHA' }
-          uv run --locked --no-sync python -P "$env:RUNNER_TEMP/docker_mcp_timing.py" `
+          uv run --locked --no-sync python -P "$env:RUNNER_TEMP/mcp_launch_cwd_timing.py" `
             -p no:cacheprovider -n 0 -q -s --cov=src/conductor --cov-report= `
             -m "not real_api and not install_scripts and not performance and not docker_integration" `
-            tests/test_engine/test_docker_mcp_entry_lifecycle.py::test_sequential_children_release_peers_without_finalizing_root
+            tests/test_mcp/test_serve_launch_cwd_integration.py
           exit $LASTEXITCODE
