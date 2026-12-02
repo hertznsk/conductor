@@ -47,7 +47,7 @@ jobs:
           uv sync --locked --group dev --extra claude-agent-sdk --extra telemetry
           exit $LASTEXITCODE
 
-      - name: Compare telemetry instrumentation tests in both orders
+      - name: Compare Fleet gate retry tests in both orders
         shell: pwsh
         env:
           CANDIDATE_SHA: ${{ steps.source.outputs.candidate }}
@@ -58,10 +58,10 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $candidate -ne $env:CANDIDATE_SHA) { throw 'Wrong candidate' }
           $baseline = git rev-parse 'HEAD^'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $target = 'tests/test_telemetry/test_provider_instrumentation.py'
+          $target = 'tests/test_fleet/test_tui_actions.py'
           $delta = @(git diff --name-only $baseline $candidate)
           if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 1 -or $delta[0] -ne $target) {
-            throw 'The benchmark pair must differ only in the telemetry test module.'
+            throw 'The benchmark pair must differ only in the Fleet action test module.'
           }
           $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/pytest-ab"
           $revs = @($baseline, $candidate, $candidate, $baseline)
@@ -74,7 +74,8 @@ jobs:
             uv run --locked --no-sync pytest -p no:cacheprovider -n 2 --dist loadfile -v --tb=short `
               --cov=src/conductor "--cov-report=xml:$prefix-coverage.xml" --cov-report=term-missing `
               -m "not real_api and not install_scripts and not performance and not docker_integration" `
-              "--junitxml=$prefix-junit.xml" "--basetemp=$prefix-tmp" --durations=9 $target
+              "--junitxml=$prefix-junit.xml" "--basetemp=$prefix-tmp" --durations=8 `
+              "${target}::TestGateInputCollection"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if (-not (Test-Path -LiteralPath "$prefix-junit.xml" -PathType Leaf)) {
               throw "Missing JUnit report for round $i"
