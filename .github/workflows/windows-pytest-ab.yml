@@ -28,15 +28,6 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               output.write(f'candidate={match[1]}\n')
 
-      - name: Materialize temporary Fleet benchmark fixture
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      - name: Copy the benchmark fixture outside the product checkout
-        run: Copy-Item './diagnostics/windows/fleet_temp_siblings.py' "$env:RUNNER_TEMP/fleet_temp_siblings.py"
-
       - name: Check out candidate and baseline parent
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -56,7 +47,7 @@ jobs:
           uv sync --locked --group dev --extra claude-agent-sdk --extra telemetry
           exit $LASTEXITCODE
 
-      - name: Compare Fleet picker with occupied worker temp roots in both orders
+      - name: Compare the fake Docker daemon in both orders
         shell: pwsh
         env:
           CANDIDATE_SHA: ${{ steps.source.outputs.candidate }}
@@ -67,13 +58,12 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $candidate -ne $env:CANDIDATE_SHA) { throw 'Wrong candidate' }
           $baseline = git rev-parse 'HEAD^'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $target = 'tests/test_fleet/test_tui_actions.py'
+          $target = 'tests/test_execution/docker_fake.py'
           $delta = @(git diff --name-only $baseline $candidate)
           if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 1 -or $delta[0] -ne $target) {
-            throw 'The benchmark pair must differ only in the Fleet action test module.'
+            throw 'The benchmark pair must differ only in the fake Docker daemon.'
           }
           $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/pytest-ab"
-          $env:PYTHONPATH = $env:RUNNER_TEMP
           $revs = @($baseline, $candidate, $candidate, $baseline)
           for ($i = 0; $i -lt $revs.Count; $i++) {
             $sha = $revs[$i]
@@ -81,11 +71,12 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $prefix = Join-Path $dir.FullName "round-$i"
             Write-Host "WINDOWS_PYTEST_AB $i $sha"
-            uv run --locked --no-sync pytest -p no:cacheprovider -p fleet_temp_siblings -n 2 --dist loadfile -v --tb=short `
+            uv run --locked --no-sync pytest -p no:cacheprovider -n 2 --dist loadfile -v --tb=short `
               --cov=src/conductor "--cov-report=xml:$prefix-coverage.xml" --cov-report=term-missing `
               -m "not real_api and not install_scripts and not performance and not docker_integration" `
               "--junitxml=$prefix-junit.xml" "--basetemp=$prefix-tmp" --durations=8 `
-              "${target}::TestDirectoryPickerModal" "${target}::TestChangeLaunchDirectory"
+              tests/test_execution/test_docker_backend.py tests/test_engine/test_mcp_step_workflow.py `
+              tests/test_mcp/test_docker_control.py
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if (-not (Test-Path -LiteralPath "$prefix-junit.xml" -PathType Leaf)) {
               throw "Missing JUnit report for round $i"
