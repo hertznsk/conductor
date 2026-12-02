@@ -42,12 +42,14 @@ async def _assert_cancelled_control(
     owner: psutil.Process,
     cancel_and_drain: Callable[[], Awaitable[None]],
     receive: Callable[[], Awaitable[bytes]],
+    *,
+    owner_wait_timeout: float = 5,
 ) -> None:
     try:
         await cancel_and_drain()
     finally:
         with preserve_primary():
-            await asyncio.to_thread(owner.wait, timeout=5)
+            await asyncio.to_thread(owner.wait, timeout=owner_wait_timeout)
             assert not owner.is_running()
     try:
         assert await receive() == b""
@@ -267,7 +269,10 @@ async def test_cancelled_control_socket_guards(
                 await _assert_cancelled_control(owner, cancel_and_drain, receive)
             else:
                 with pytest.raises(expected) as caught:
-                    await _assert_cancelled_control(owner, cancel_and_drain, receive)
+                    # The live child is held on stdin; an immediate native wait must time out.
+                    await _assert_cancelled_control(
+                        owner, cancel_and_drain, receive, owner_wait_timeout=0 if live else 5
+                    )
                 if drain_failure:
                     assert caught.value is primary
                     assert isinstance(caught.value.__cause__, psutil.TimeoutExpired)
