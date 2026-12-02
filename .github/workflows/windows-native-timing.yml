@@ -28,7 +28,7 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               output.write(f'sha={tag[1]}\n')
 
-      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -36,7 +36,7 @@ jobs:
       - name: Materialize temporary timing script
         run: Copy-Item './diagnostics/windows/native_fixture_timing.py' "$env:RUNNER_TEMP/native_fixture_timing.py"
 
-      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ steps.source.outputs.sha }}
           persist-credentials: false
