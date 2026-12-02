@@ -9,6 +9,7 @@ the full rationale.
 
 import re
 import tempfile
+from functools import cache
 from pathlib import Path
 from typing import cast
 
@@ -185,16 +186,16 @@ def _isolated_runs_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     developer's real ``~/.conductor/runs`` and, on a machine with a live
     dashboard, its live token.
 
-    Also asserts, on every call, that the resolved directory is never the
-    real home — a meta-guard in case a future test bypasses the monkeypatch
-    (e.g. by importing ``runs_dir`` before this fixture runs).
+    Install the guard before every test, but only create the directory on
+    the first lookup so tests that never use the registry do no filesystem work.
     """
     runs_dir = tmp_path / "runs_isolated_for_tests"
-    runs_dir.mkdir()
     real_home_runs_dir = Path.home() / ".conductor" / "runs"
 
+    @cache
     def _isolated() -> Path:
         assert runs_dir != real_home_runs_dir
+        runs_dir.mkdir(exist_ok=True)
         return runs_dir
 
     monkeypatch.setattr("conductor.rundir.runs_dir", _isolated)
