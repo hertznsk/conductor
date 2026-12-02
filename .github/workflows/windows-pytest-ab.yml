@@ -29,10 +29,10 @@ jobs:
               output.write(f'candidate={match[1]}\n')
 
       - name: Check out candidate and baseline parent
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ steps.source.outputs.candidate }}
-          fetch-depth: 4
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Install uv
@@ -47,7 +47,7 @@ jobs:
           uv sync --locked --group dev --extra claude-agent-sdk --extra telemetry
           exit $LASTEXITCODE
 
-      - name: Compare Claude gate and Hermes tests in both orders
+      - name: Compare native Windows tests in both orders
         shell: pwsh
         env:
           CANDIDATE_SHA: ${{ steps.source.outputs.candidate }}
@@ -56,14 +56,13 @@ jobs:
         run: |
           $candidate = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $candidate -ne $env:CANDIDATE_SHA) { throw 'Wrong candidate' }
-          $baseline = git rev-parse 'HEAD~3'
+          $baseline = git rev-parse 'HEAD^'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $target = 'tests/test_config/test_claude_subscription_real_gate.py'
-          $hermes = 'tests/test_providers/test_hermes.py'
+          $target = 'tests/test_execution/test_local_windows_launch.py'
+          $fixture = 'tests/test_execution/windows_launch_fixture.py'
           $delta = @(git diff --name-only $baseline $candidate)
-          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 2 -or
-              $delta -notcontains $target -or $delta -notcontains $hermes) {
-            throw 'The benchmark pair must differ only in the Claude gate and Hermes modules.'
+          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 1 -or $delta[0] -ne $fixture) {
+            throw 'The benchmark pair must differ only in the native Windows peer.'
           }
           $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/pytest-ab"
           $revs = @($baseline, $candidate, $candidate, $baseline)
@@ -76,10 +75,7 @@ jobs:
             uv run --locked --no-sync pytest -p no:cacheprovider -n 2 --dist loadfile -v --tb=short `
               --cov=src/conductor "--cov-report=xml:$prefix-coverage.xml" --cov-report=term-missing `
               -m "not real_api and not install_scripts and not performance and not docker_integration" `
-              "--junitxml=$prefix-junit.xml" "--basetemp=$prefix-tmp" `
-              "${target}::TestStructuralAllowlist" "${target}::TestSandboxIsolation" `
-              "${target}::TestSandboxPrerequisites" `
-              "${hermes}::TestHermesExecute::test_interrupt_signal_raises_provider_error"
+              "--junitxml=$prefix-junit.xml" "--basetemp=$prefix-tmp" $target
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if (-not (Test-Path -LiteralPath "$prefix-junit.xml" -PathType Leaf)) {
               throw "Missing JUnit report for round $i"
