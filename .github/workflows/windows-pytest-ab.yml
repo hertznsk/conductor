@@ -47,7 +47,7 @@ jobs:
           uv sync --locked --group dev --extra claude-agent-sdk --extra telemetry
           exit $LASTEXITCODE
 
-      - name: Compare Docker control cancellation and bounds in both orders
+      - name: Compare the Claude sandbox tests in both orders
         shell: pwsh
         env:
           CANDIDATE_SHA: ${{ steps.source.outputs.candidate }}
@@ -58,10 +58,10 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $candidate -ne $env:CANDIDATE_SHA) { throw 'Wrong candidate' }
           $baseline = git rev-parse 'HEAD^'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $target = 'tests/test_mcp/test_docker_control.py'
+          $target = 'tests/test_config/test_claude_subscription_real_gate.py'
           $delta = @(git diff --name-only $baseline $candidate)
           if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 1 -or $delta[0] -ne $target) {
-            throw 'The benchmark pair must differ only in Docker control tests.'
+            throw 'The benchmark pair must differ only in the Claude gate test module.'
           }
           $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/pytest-ab"
           $revs = @($baseline, $candidate, $candidate, $baseline)
