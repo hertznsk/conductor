@@ -6,14 +6,9 @@ Control commands reuse the existing fake daemon; only a direct server start owns
 
 from __future__ import annotations
 
-import io
 import json
 import os
-import runpy
-import subprocess
 import sys
-import threading
-import traceback
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -132,8 +127,15 @@ def main() -> int:
     )
     server = next((c for c in containers.values() if c["Id"] == argv[-1]), None)
     if server is None and argv[0] != "run":
+        import io
+        import runpy
+        import threading
+
         # Preserve the old helper's empty input and ten-second failure bound in this process.
         def expire_control() -> None:
+            import subprocess
+            import traceback
+
             traceback.print_exception(
                 subprocess.TimeoutExpired([sys.executable, str(helper), *argv], 10)
             )
@@ -153,6 +155,9 @@ def main() -> int:
                 sys.stdin = previous_stdin
                 deadline.cancel()
                 deadline.join()
+
+    import subprocess
+
     control = subprocess.run(
         [sys.executable, str(helper), *argv],
         input=b"",
