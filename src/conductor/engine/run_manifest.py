@@ -98,6 +98,8 @@ from conductor.providers.resolution import (
 
 if TYPE_CHECKING:
     from conductor.bundle.collector import CollectedBundle, _Collector, _WorkflowNode
+    from conductor.bundle.oci_source import OciWorkflowFiles
+    from conductor.config.schema import ProviderSettings
 
 REMOTE_AGENT_PROVIDERS = frozenset({"copilot", "openai", "claude"})
 RESERVED_AGENT_ENV_NAMES = frozenset(
@@ -1106,6 +1108,8 @@ def compile_run_manifest(
     workflow_path: Path | None,
     environment: ResolvedEnvironment,
     _preflight: RunPreflight | None = None,
+    oci_files: OciWorkflowFiles | None = None,
+    oci_provider: ProviderSettings | None = None,
 ) -> ResolvedRunManifest:
     """Compile the run-invariant execution manifest for a workflow configuration.
 
@@ -1134,6 +1138,11 @@ def compile_run_manifest(
     """
     if _preflight is not None:
         _preflight.require_matches(config, workflow_path, environment)
+    if oci_provider is not None and config.workflow.runtime.provider != oci_provider:
+        runtime = config.workflow.runtime.model_copy(update={"provider": oci_provider})
+        config = config.model_copy(
+            update={"workflow": config.workflow.model_copy(update={"runtime": runtime})}
+        )
     workspace = config.workflow.workspace
     if workspace is not None and workspace.mode == "isolated":
         raise ConfigurationError(
@@ -1149,14 +1158,21 @@ def compile_run_manifest(
         for key, step in _iter_executable_steps(config):
             if not isinstance(step, WorkflowStepDef):
                 continue
-            child_path = workflow_path.parent / step.workflow
-            if not child_path.is_file():
-                continue  # Registry and dynamic references are resolved at reach time.
+            if oci_files is not None:
+                child_path = oci_files.child(workflow_path, step.workflow)
+                if child_path is None:
+                    continue  # External workflows use the existing resolver at reach time.
+            else:
+                child_path = workflow_path.parent / step.workflow
+                if not child_path.is_file():
+                    continue  # Registry and dynamic references are resolved at reach time.
             from conductor.config.loader import load_config
 
             try:
-                child = load_config(child_path)
+                child = load_config(child_path, oci_files=oci_files)
             except ConfigurationError:
+                if oci_files is not None:
+                    raise
                 # Broken children still fail at reach time, preserving subworkflow_failed events.
                 continue
             if child.workflow.workspace is not None:
@@ -1255,7 +1271,7 @@ def compile_run_manifest(
     secrets.extend(_compile_mcp_secret_uses(config, environment, profiles))
 
     preflight = _preflight
-    if workflow_path is not None:
+    if workflow_path is not None and oci_files is None:
         preflight = preflight or RunPreflight(config, workflow_path, environment)
         if (
             preflight.workspace is not None
@@ -1265,7 +1281,11 @@ def compile_run_manifest(
             preflight.validate_local()
     digest: str | None = None
     if workflow_path is not None:
-        digest = preflight.workflow_digest(workflow_path) if preflight is not None else None
+        if oci_files is not None:
+            _, entry = oci_files.declared.file(oci_files.owner(workflow_path))
+            digest = entry.digest
+        else:
+            digest = preflight.workflow_digest(workflow_path) if preflight is not None else None
         if digest is None:
             digest = f"sha256:{hashlib.sha256(workflow_path.read_bytes()).hexdigest()}"
 

@@ -37,6 +37,61 @@ from conductor.engine.limits import LimitEnforcer
 from conductor.exceptions import CheckpointError
 from conductor.redaction import REDACTED_MARKER, RunRedactor
 
+
+def test_oci_rotation_isolates_the_pin_and_legacy_checkpoints(tmp_path: Path) -> None:
+    # Requirement: periodic rotation must not mix a pin with another pin or legacy files.
+    from conductor.bundle.oci_source import OciWorkflowIdentity
+
+    entry = tmp_path / "start.yaml"
+    entry.write_text("verified entrypoint", encoding="utf-8")
+    tag = "oci://registry.example/repo:live"
+    a = OciWorkflowIdentity(
+        tag, "oci://registry.example/repo@sha256:" + "a" * 64, "digest-a", "tree/start.yaml"
+    )
+    b = OciWorkflowIdentity(
+        tag, "oci://registry.example/repo@sha256:" + "b" * 64, "digest-b", "tree/start.yaml"
+    )
+
+    def save(identity: OciWorkflowIdentity | None) -> Path:
+        contract = None
+        if identity is not None:
+            contract = {
+                "workflow_digest": CheckpointManager.compute_workflow_hash(entry),
+                "bundle_digest": identity.bundle_digest,
+                "manifest_digest": "manifest",
+                "environment_digest": "environment",
+                "environment_name": "local/default",
+                "environment_source": "builtin",
+                "environment_path": None,
+                "provider_override": None,
+            }
+        saved = CheckpointManager.save_checkpoint(
+            entry,
+            _make_context(),
+            _make_limits(),
+            "step",
+            None,
+            {},
+            run_id="same-run",
+            trigger="periodic",
+            resume_contract=contract,
+            workflow_source=identity,
+        )
+        assert saved is not None
+        return saved
+
+    first, legacy, other, latest = save(a), save(None), save(b), save(a)
+    CheckpointManager.rotate_periodic_checkpoints(entry, "same-run", 1, oci_pin=a.pinned_ref)
+
+    assert not first.exists()
+    assert legacy.exists() and other.exists()
+    assert CheckpointManager.find_latest_checkpoint(entry) == legacy
+    restored = CheckpointManager.list_checkpoints(oci_ref=tag)
+    assert {cp.file_path for cp in restored} == {latest, other}
+    assert CheckpointManager.load_checkpoint(latest).workflow_source == a
+    assert "workflow_path" not in json.loads(latest.read_text(encoding="utf-8"))
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -1165,6 +1220,44 @@ class TestFindLatestByCreatedAt:
 
 
 class TestLifecycleCheckpointBlocks:
+    @pytest.mark.parametrize(
+        "oci_fields",
+        [
+            {},
+            {"provider_override": None},
+            {"environment_source": "synthetic-source-value"},
+            {"environment_path": None},
+        ],
+        ids=["legacy-managed", "override", "environment-source", "environment-path"],
+    )
+    def test_disk_resume_contract_requires_oci_identity_only_for_oci_fields(
+        self, tmp_path: Path, oci_fields: dict[str, str | None]
+    ) -> None:
+        # Requirement: OCI-only fields require an identity; legacy bundle markers do not.
+        path = _write_checkpoint_file(
+            tmp_path, "schema.json", "2026-01-01T00:00:00Z", run_id="r1", trigger="failure"
+        )
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        contract = {
+            "workflow_digest": "sha256:w",
+            "environment_name": "dev",
+            "environment_digest": "sha256:e",
+            "manifest_digest": "sha256:m",
+            "bundle_digest": "sha256:bundle",
+            **oci_fields,
+        }
+        payload["resume_contract"] = contract
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+        if oci_fields:
+            with pytest.raises(CheckpointError) as error:
+                CheckpointManager.load_checkpoint(path)
+            assert str(error.value) == "Corrupt OCI checkpoint: missing workflow_source."
+        else:
+            checkpoint = CheckpointManager.load_checkpoint(path)
+            assert checkpoint.workflow_source is None
+            assert checkpoint.resume_contract == contract
+
     def test_nested_lifecycle_keys_survive_secret_collisions(self, tmp_path: Path) -> None:
         # Requirement: lifecycle protocol and backend identity keys survive redaction.
         secret = "private-token"

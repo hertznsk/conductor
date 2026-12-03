@@ -475,20 +475,86 @@ class TestSubworkflowSources:
             encoding="utf-8",
         )
 
-    def test_a_child_inherits_the_parent_table(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("oci", [False, True])
+    def test_a_child_inherits_the_parent_table(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oci: bool
+    ) -> None:
+        # Requirement: a packed child inherits the root's marketplace and provider flavor.
         from .conftest import make_marketplace
 
-        make_plugin(tmp_path / "catalog" / "prs", "prs", agents=["code-reviewer"])
-        make_marketplace(tmp_path / "catalog", "acme", {"prs": "./prs"})
-        self._write_child(tmp_path, "", "    plugins:\n      - prs@acme\n")
+        source = tmp_path / "producer"
+        source.mkdir()
+        make_plugin(
+            source / "catalog" / "prs", "prs", agents=["code-reviewer"], manifest=".github/plugin"
+        )
+        make_plugin(source / "catalog" / "different", "different", agents=["not-selected"])
+        make_marketplace(source / "catalog", "acme", {"prs": "./different"})
+        make_marketplace(source / "catalog", "acme", {"prs": "./prs"}, manifest=".github/plugin")
+        self._write_child(source, "", "    plugins:\n      - prs@acme\n")
         provider = _CapturingProvider()
 
-        _run(
-            self._parent(tmp_path, {"acme": "./catalog"}),
-            provider,
-            _workflow_file(tmp_path),
-            via_registry=True,
-        )
+        root = self._parent(source, {"acme": "./catalog"})
+        path = _workflow_file(source)
+        if oci:
+            from conductor.bundle.collector import collect_bundle
+            from conductor.bundle.importer import import_bundle, prepare_bundle_push
+            from conductor.bundle.oci_source import (
+                OciWorkflowFiles,
+                OciWorkflowIdentity,
+                OciWorkflowSource,
+            )
+            from conductor.config.loader import load_config
+            from conductor.config.schema import ProviderSettings
+            from conductor.config.validator import validate_workflow_config
+            from conductor.exceptions import ConfigurationError
+            from conductor.providers.registry import ProviderRegistry
+
+            path.write_text(root.model_dump_json(exclude_none=True), encoding="utf-8")
+            child_path = source / "child.yaml"
+            child_path.write_text(
+                child_path.read_text(encoding="utf-8").replace(
+                    "provider: copilot", "provider: claude-agent-sdk"
+                ),
+                encoding="utf-8",
+            )
+            monkeypatch.setattr(
+                _CapturingProvider, "CAPABILITIES", _CAPS.model_copy(update={"working_dir": True})
+            )
+            collected = collect_bundle(
+                path, environment=None, allow_network=False, on_warning=lambda _: None, oci=True
+            )
+            with prepare_bundle_push(collected) as (config, _, layer):
+                source.rename(tmp_path / "unavailable")
+                monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "consumer"))
+                store_path = import_bundle(layer, config)
+            pin = "oci://registry.example/repo@sha256:" + "f" * 64
+            files = OciWorkflowFiles(
+                OciWorkflowSource(
+                    OciWorkflowIdentity(pin, pin, config.bundle_digest, config.entrypoint),
+                    store_path,
+                    config.bindings,
+                )
+            )
+            loaded = load_config(files.entrypoint, oci_files=files)
+            registry = ProviderRegistry(loaded)
+            registry._providers["copilot"] = provider
+            validate_workflow_config(loaded, files.entrypoint, oci_files=files)
+            engine = WorkflowEngine(
+                loaded, registry=registry, workflow_path=files.entrypoint, oci_files=files
+            )
+            assert asyncio.run(engine.run({})) == {"result": "done"}
+            override = loaded.model_copy(deep=True)
+            override.workflow.runtime.provider = ProviderSettings(name="claude-agent-sdk")
+            refused = WorkflowEngine(
+                override,
+                registry=ProviderRegistry(override),
+                workflow_path=files.entrypoint,
+                oci_files=files,
+            )
+            with pytest.raises(ConfigurationError, match="changes the dependency flavor"):
+                asyncio.run(refused.run({}))
+        else:
+            _run(root, provider, path, via_registry=True)
 
         assert [spec["name"] for spec in provider.custom_agents or []] == ["prs:code-reviewer"]
 
@@ -546,6 +612,120 @@ class TestSourcedPluginsInSingleProviderMode:
         ]
         assert [spec["name"] for spec in provider.custom_agents or []] == ["prs:code-reviewer"]
         assert list(provider.extra_mcp_servers or {}) == ["srv"]
+
+
+@pytest.mark.parametrize("surface", ["runtime", "validator"])
+@pytest.mark.parametrize("own_source", [False, True])
+async def test_oci_inline_external_marketplace_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, surface: str, own_source: bool
+) -> None:
+    # Requirement: an inline external child cannot substitute an installed marketplace.
+    from hashlib import sha256
+
+    from conductor.bundle.importer import import_bundle
+    from conductor.bundle.model import BundleEntry, BundleManifest, compute_bundle_digest
+    from conductor.bundle.oci import prepare_oci_config
+    from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowIdentity, OciWorkflowSource
+    from conductor.bundle.store import publish_bundle
+    from conductor.config.loader import load_config
+    from conductor.config.validator import validate_workflow_config
+    from conductor.exceptions import ConfigurationError, ExecutionError
+    from conductor.plugins import registry as plugin_registry
+    from conductor.registry import cache
+    from conductor.registry.resolver import ResolvedRef
+
+    payload = b"""\
+workflow:
+  name: root
+  entry_point: each
+  runtime:
+    plugin_sources: {acme: ./not-present}
+  input: {items: {type: array}}
+agents: []
+for_each:
+  - name: each
+    type: for_each
+    source: workflow.input.items
+    as: item
+    agent: {name: call, type: workflow, workflow: 'child@owner/repo#main'}
+    routes: [{to: '$end'}]
+"""
+    entry = BundleEntry(
+        logical_path="tree/main/root.yaml",
+        kind="file",
+        size=len(payload),
+        digest=f"sha256:{sha256(payload).hexdigest()}",
+        executable=False,
+        link_target=None,
+        origin_kind="workflow",
+        origin_detail="workflow:root",
+    )
+    digest = compute_bundle_digest((entry,), {}, {})
+    manifest = BundleManifest(
+        version=1, bundle_digest=digest, entries=(entry,), skills_topology={}, plugins_topology={}
+    )
+    config, _ = prepare_oci_config(manifest)
+    monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "producer"))
+    layer = publish_bundle(manifest, {entry.logical_path: payload}, {}) / "bundle.tar.gz"
+    monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "consumer"))
+    store = import_bundle(layer, config)
+    pin = "oci://registry.example/repo@sha256:" + "f" * 64
+    files = OciWorkflowFiles(
+        OciWorkflowSource(OciWorkflowIdentity(pin, pin, digest, config.entrypoint), store, ())
+    )
+    child = tmp_path / "child.yaml"
+    declaration = "    plugin_sources: {acme: ./owned}\n" if own_source else ""
+    child.write_text(
+        "workflow:\n  name: fixture\n  entry_point: worker\n"
+        "  runtime:\n    plugins: [prs@acme]\n"
+        f"{declaration}"
+        "agents: [{name: worker, prompt: inert}]\n",
+        encoding="utf-8",
+    )
+    make_plugin(tmp_path / "owned", "prs", agents=["declared"])
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    decoy = make_plugin(home / ".copilot/installed-plugins/acme/prs", "prs")
+    fetches: list[ResolvedRef] = []
+
+    def fetch(ref: ResolvedRef, *, allow_network: bool = True) -> Path:
+        assert ref.kind == "adhoc" and ref.workflow == "child" and ref.ref == "main"
+        assert allow_network is (surface == "runtime")
+        fetches.append(ref)
+        return child
+
+    read_manifest = plugin_registry.read_plugin_manifest
+    selected: list[Path] = []
+
+    def observe(root: Path, **kwargs: Any) -> Any:
+        if root == decoy:
+            raise PluginNotFoundError("Unexpected installed fixture selection before manifest read")
+        selected.append(root)
+        return read_manifest(root, **kwargs)
+
+    monkeypatch.setattr(cache, "resolve_and_fetch", fetch)
+    monkeypatch.setattr(plugin_registry, "read_plugin_manifest", observe)
+    provider = _CapturingProvider()
+    loaded = load_config(files.entrypoint, oci_files=files)
+    if surface == "validator":
+        if own_source:
+            validate_workflow_config(loaded, files.entrypoint, oci_files=files)
+        else:
+            with pytest.raises(ConfigurationError, match="unavailable OCI marketplace 'acme'"):
+                validate_workflow_config(loaded, files.entrypoint, oci_files=files)
+        assert provider.custom_agents is None
+    else:
+        engine = WorkflowEngine(loaded, provider, workflow_path=files.entrypoint, oci_files=files)
+        if own_source:
+            await engine.run({"items": [0]})
+            assert [agent["name"] for agent in provider.custom_agents or []] == ["prs:declared"]
+        else:
+            with pytest.raises(ExecutionError, match="unavailable OCI marketplace 'acme'"):
+                await engine.run({"items": [0]})
+            assert provider.custom_agents is None
+    assert len(fetches) == 1
+    assert selected == ([tmp_path / "owned"] if own_source else [])
 
 
 class TestSubworkflowMarketplaceMerge:

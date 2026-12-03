@@ -64,8 +64,9 @@ from conductor.templating import is_jinja_template
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from conductor.bundle.oci_source import OciWorkflowFiles
     from conductor.config.environment import ResolvedEnvironment
-    from conductor.config.schema import StepDef, WorkflowConfig
+    from conductor.config.schema import ProviderName, StepDef, WorkflowConfig
     from conductor.engine.run_manifest import RunPreflight
     from conductor.plugins.registry import ResolvedPlugin
     from conductor.skills import ResolvedSkill
@@ -298,6 +299,9 @@ def validate_workflow_config(
     _visited_subworkflows: frozenset[tuple[int, int]] | None = None,
     _subworkflow_depth: int = 0,
     _environment_context: _EnvironmentValidationContext | None = None,
+    oci_files: OciWorkflowFiles | None = None,
+    _oci_provider: ProviderName | None = None,
+    _inherited_oci_marketplaces: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Perform comprehensive validation of a workflow configuration.
 
@@ -325,6 +329,13 @@ def validate_workflow_config(
     """
     errors: list[str] = []
     warnings: list[str] = []
+    own_sources = frozenset(config.workflow.runtime.plugin_sources)
+    if oci_files is not None:
+        workflow_path = workflow_path if workflow_path is not None else oci_files.entrypoint
+        _oci_provider = _oci_provider or config.workflow.runtime.provider.name
+        oci_marketplaces = _inherited_oci_marketplaces | own_sources
+    else:
+        oci_marketplaces = _inherited_oci_marketplaces - own_sources
     if _environment_context is None:
         _environment_context = {
             "refs_found": False,
@@ -369,7 +380,7 @@ def validate_workflow_config(
         )
     else:
         workspace_errors, workspace_warnings = _validate_workspace_policy(
-            config, _environment_context, workflow_path
+            config, _environment_context, workflow_path, oci_files=oci_files
         )
         errors.extend(workspace_errors)
         warnings.extend(workspace_warnings)
@@ -511,6 +522,9 @@ def validate_workflow_config(
             _visited=_visited_subworkflows,
             _depth=_subworkflow_depth,
             _environment_context=_environment_context,
+            oci_files=oci_files,
+            _oci_provider=_oci_provider,
+            _oci_marketplaces=oci_marketplaces,
         )
         errors.extend(sub_errors)
         warnings.extend(sub_warnings)
@@ -534,7 +548,13 @@ def validate_workflow_config(
     # Cross-check workflow features against each provider's declared
     # ProviderCapabilities (issue #241). Surfaces silent capability
     # mismatches at validate time rather than at runtime.
-    cap_errors, cap_warnings = _validate_provider_capabilities(config, workflow_path)
+    cap_errors, cap_warnings = _validate_provider_capabilities(
+        config,
+        workflow_path,
+        oci_files=oci_files,
+        oci_provider=_oci_provider,
+        unavailable_oci_marketplaces=oci_marketplaces if oci_files is None else frozenset(),
+    )
     errors.extend(cap_errors)
     warnings.extend(cap_warnings)
 
@@ -2136,6 +2156,8 @@ def _validate_workspace_policy(
     config: WorkflowConfig,
     context: _EnvironmentValidationContext,
     workflow_path: Path | None = None,
+    *,
+    oci_files: OciWorkflowFiles | None = None,
 ) -> tuple[list[str], list[str]]:
     """Check reserved modes and resolved backend retention without contacting a daemon."""
     errors: list[str] = []
@@ -2171,6 +2193,7 @@ def _validate_workspace_policy(
         RunPreflight,
         _require_local_agent_runtime_ownership,
         _require_managed_local_consumer,
+        compile_run_manifest,
     )
 
     for environment_name, environment in sorted((context["environments"] or {}).items()):
@@ -2206,6 +2229,17 @@ def _validate_workspace_policy(
                     "workspaces; choose a retaining backend or drop persistence."
                 )
         if has_local and local_checks_passed and workflow_path is not None:
+            if oci_files is not None:
+                try:
+                    compile_run_manifest(
+                        config,
+                        workflow_path=workflow_path,
+                        environment=environment,
+                        oci_files=oci_files,
+                    )
+                except ConfigurationError as exc:
+                    errors.append(str(exc))
+                continue
             preflights = context.setdefault("preflights", {})
             preflight = preflights.get(environment_name)
             if preflight is None:
@@ -2363,6 +2397,9 @@ def _validate_subworkflow_refs(
     _visited: frozenset[tuple[int, int]] | None = None,
     _depth: int = 0,
     _environment_context: _EnvironmentValidationContext | None = None,
+    oci_files: OciWorkflowFiles | None = None,
+    _oci_provider: ProviderName | None = None,
+    _oci_marketplaces: frozenset[str] = frozenset(),
 ) -> tuple[list[str], list[str]]:
     """Validate all ``type: workflow`` agent references in *config*.
 
@@ -2420,9 +2457,23 @@ def _validate_subworkflow_refs(
             )
 
     for _agent_name, workflow_ref, label in candidates:
-        sub_path, ref_errors = _resolve_subworkflow_ref_for_validation(
-            workflow_ref, label, base_dir
-        )
+        child_files = oci_files
+        if oci_files is not None and workflow_path is not None:
+            try:
+                sub_path = oci_files.child(workflow_path, workflow_ref)
+            except ConfigurationError as exc:
+                errors.append(f"{label}: {exc}")
+                continue
+            ref_errors = []
+            if sub_path is None:
+                child_files = None
+                sub_path, ref_errors = _resolve_subworkflow_ref_for_validation(
+                    workflow_ref, label, base_dir, oci_external=True
+                )
+        else:
+            sub_path, ref_errors = _resolve_subworkflow_ref_for_validation(
+                workflow_ref, label, base_dir
+            )
         errors.extend(ref_errors)
         if sub_path is None:
             continue
@@ -2462,7 +2513,7 @@ def _validate_subworkflow_refs(
                 None,
             )
             if sub_config is None:
-                sub_config = load_config(sub_path)
+                sub_config = load_config(sub_path, oci_files=child_files)
         except Exception as exc:
             errors.append(f"{label}: failed to load sub-workflow '{sub_path}': {exc}")
             continue
@@ -2476,6 +2527,11 @@ def _validate_subworkflow_refs(
                 _visited_subworkflows=_visited | {canonical},
                 _subworkflow_depth=_depth + 1,
                 _environment_context=_environment_context,
+                oci_files=child_files,
+                _oci_provider=_oci_provider if child_files is not None else None,
+                _inherited_oci_marketplaces=_oci_marketplaces
+                if label.startswith("agent ") or (oci_files is not None and child_files is None)
+                else frozenset(),
             )
             warnings.extend(f"{label} → sub-workflow '{sub_path.name}': {w}" for w in sub_warnings)
         except ConfigurationError as exc:
@@ -2488,6 +2544,8 @@ def _resolve_subworkflow_ref_for_validation(
     workflow_ref: str,
     label: str,
     base_dir: Path,
+    *,
+    oci_external: bool = False,
 ) -> tuple[Path | None, list[str]]:
     """Resolve a ``workflow:`` field value to a local path for validation.
 
@@ -2509,9 +2567,11 @@ def _resolve_subworkflow_ref_for_validation(
     errors: list[str] = []
 
     # Step 1: check for an existing file beside the parent workflow first.
-    candidate = (base_dir / workflow_ref).resolve()
-    if candidate.is_file():
-        return candidate, errors
+    candidate = base_dir / workflow_ref
+    if not oci_external:
+        candidate = candidate.resolve()
+        if candidate.is_file():
+            return candidate, errors
 
     # Step 1b: when the parent workflow lives inside a registry SHA cache,
     # try to auto-fetch a sibling workflow from the same registry. Mirrors
@@ -2524,7 +2584,7 @@ def _resolve_subworkflow_ref_for_validation(
     looks_like_file = "@" not in workflow_ref and (
         "/" in workflow_ref or "\\" in workflow_ref or candidate.suffix.lower() in {".yaml", ".yml"}
     )
-    if looks_like_file:
+    if looks_like_file and not oci_external:
         try:
             auto_fetched = auto_fetch_relative_workflow(candidate)
         except RegistryError as exc:
@@ -2547,7 +2607,11 @@ def _resolve_subworkflow_ref_for_validation(
     # Named registry or ad-hoc reference: fetch (uses cache; makes network
     # request on first access).
     try:
-        sub_path = resolve_and_fetch(resolved)
+        sub_path = (
+            resolve_and_fetch(resolved, allow_network=False)
+            if oci_external
+            else resolve_and_fetch(resolved)
+        )
     except RegistryError as exc:
         errors.append(f"{label}: failed to fetch sub-workflow '{workflow_ref}': {exc}")
         return None, errors
@@ -2936,6 +3000,10 @@ def _references_loop_variable(template: str, loop_var: str) -> bool:
 def _validate_provider_capabilities(
     config: WorkflowConfig,
     workflow_path: Path | None = None,
+    *,
+    oci_files: OciWorkflowFiles | None = None,
+    oci_provider: ProviderName | None = None,
+    unavailable_oci_marketplaces: frozenset[str] = frozenset(),
 ) -> tuple[list[str], list[str]]:
     """Cross-check workflow features against each provider's declared capabilities.
 
@@ -2968,7 +3036,12 @@ def _validate_provider_capabilities(
     errors: list[str] = []
     warnings: list[str] = []
 
-    default_provider = config.workflow.runtime.provider.name
+    default_provider = oci_provider or config.workflow.runtime.provider.name
+    oci_owner = (
+        oci_files.owner(workflow_path)
+        if oci_files is not None and workflow_path is not None
+        else None
+    )
     workflow_mcp_servers = config.workflow.runtime.mcp_servers
     # Workflow-wide reasoning-effort / session-timeout defaults. Bound at the
     # top of the function — above the nested helpers that consume them — so
@@ -3010,7 +3083,11 @@ def _validate_provider_capabilities(
         plugin_source_problems,
         plugin_source_errors,
         unavailable_sources,
-    ) = _resolve_declared_sources(config, skill_base_dir)
+    ) = (
+        _resolve_declared_sources(config, skill_base_dir)
+        if oci_files is None
+        else ({}, [], [], set())
+    )
     warnings.extend(plugin_source_problems)
     errors.extend(plugin_source_errors)
 
@@ -3164,6 +3241,12 @@ def _validate_provider_capabilities(
         if (not entries and not discovery_on) or not caps.skills:
             return
 
+        if discovery_on and oci_files is not None:
+            errors.append(
+                f"Agent '{agent.name}': OCI does not support project or personal discovery."
+            )
+            return
+
         if discovery_on and uses_native_skills(provider_name) is False:
             # Eager injection prepends every skill body to every call, and a
             # discovered set is unbounded and machine-dependent — the measured
@@ -3209,14 +3292,18 @@ def _validate_provider_capabilities(
         key = (tuple(entries), sources, exclude)
         if key not in skill_cache:
             try:
-                skill_cache[key] = resolve_effective_skills(
-                    list(entries),
-                    sources=sources,
-                    exclude=exclude,
-                    base_dir=skill_base_dir,
-                    on_warning=warnings.append,
+                skill_cache[key] = (
+                    oci_files.skills(oci_owner, entries)
+                    if oci_files is not None and oci_owner is not None
+                    else resolve_effective_skills(
+                        list(entries),
+                        sources=sources,
+                        exclude=exclude,
+                        base_dir=skill_base_dir,
+                        on_warning=warnings.append,
+                    )
                 )
-            except SkillError as exc:
+            except (SkillError, ConfigurationError) as exc:
                 skill_cache[key] = str(exc)
         resolved = skill_cache[key]
         if isinstance(resolved, str):
@@ -3320,6 +3407,10 @@ def _validate_provider_capabilities(
                     declared_sources=unavailable_sources,
                     on_warning=warnings.append,
                     flavor=flavor,
+                    manifest_reader=oci_files.plugin_reader(oci_owner, flavor)
+                    if oci_files is not None and oci_owner is not None
+                    else None,
+                    unavailable_inherited=unavailable_oci_marketplaces,
                 )
             except PluginSourceUnavailableError as exc:
                 # The one plugin failure that is not a problem with the
@@ -3331,7 +3422,7 @@ def _validate_provider_capabilities(
                 # which checks were skipped — reporting "valid" when whole
                 # categories of check never ran would be the worse lie.
                 plugin_cache[key] = _DeferredPluginCheck(str(exc))
-            except (PluginError, SkillError) as exc:
+            except (PluginError, SkillError, ConfigurationError) as exc:
                 plugin_cache[key] = str(exc)
         resolved = plugin_cache[key]
         if isinstance(resolved, _DeferredPluginCheck):

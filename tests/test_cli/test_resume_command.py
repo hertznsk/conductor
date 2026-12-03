@@ -27,6 +27,27 @@ from conductor.engine.checkpoint import CheckpointManager
 runner = CliRunner()
 
 
+def test_explicit_oci_selector_does_not_open_an_exact_legacy_checkpoint_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: REF is a matching constraint for --from, not a workflow acquisition request.
+    from conductor.bundle.oci_remote import OciRemote
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("resume opened OCI transport")
+
+    monkeypatch.setattr(OciRemote, "__init__", forbidden)
+    workflow = _write_workflow(tmp_path)
+    checkpoint = _write_checkpoint(tmp_path, workflow)
+    workflow.rename(tmp_path / "unavailable")
+    result = runner.invoke(
+        app, ["resume", "oci://registry.example/team/run:live", "--from", str(checkpoint)]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "does not match the legacy checkpoint" in result.output
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
