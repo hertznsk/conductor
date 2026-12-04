@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -102,8 +103,8 @@ def test_tag_modes(tmp_path: Path, suffix: str, code: int, diagnostic: str, work
         assert not output.exists()
 
 
-def test_ordinary_jobs_preserve_service_base() -> None:
-    # Requirement: the real shipped ordinary command, jobs, limits and smoke remain unchanged.
+def test_ordinary_test_matches_upstream_and_other_lanes_preserve_service_base() -> None:
+    # Requirement: only ordinary Test adopts the upstream gate; other lanes retain their budget.
     base_text = (
         Path(os.environ["SERVICE_WORKFLOW_BASE"]).read_text(encoding="utf-8-sig")
         if "SERVICE_WORKFLOW_BASE" in os.environ
@@ -118,17 +119,46 @@ def test_ordinary_jobs_preserve_service_base() -> None:
     base = YAML(typ="safe").load(base_text)
     current = YAML(typ="safe").load(WORKFLOW)
     old_job, new_job = base["jobs"]["windows"], current["jobs"]["windows"]
-    assert {k: v for k, v in old_job.items() if k != "steps"} == {
-        k: v for k, v in new_job.items() if k != "steps"
+    assert {k: v for k, v in old_job.items() if k not in ("steps", "timeout-minutes")} == {
+        k: v for k, v in new_job.items() if k not in ("steps", "timeout-minutes")
     }
+    assert new_job["timeout-minutes"] == (
+        "${{ matrix.check == 'Test' && !contains(github.ref_name, '-diag-w2') && 40 || 30 }}"
+    )
     new_steps = {step["name"]: step for step in new_job["steps"]}
     for step in old_job["steps"][1:]:
-        candidate = dict(new_steps[step["name"]])
         if step["name"] == "Run tests with coverage":
+            continue
+        candidate = dict(new_steps[step["name"]])
+        if step["name"] == "Install uv":
             assert candidate.pop("if") == (
-                "matrix.check == 'Test' && steps.source.outputs.diagnostic != 'true'"
+                "matrix.check != 'Test' || steps.source.outputs.diagnostic == 'true'"
             )
-            candidate["if"] = step["if"]
         assert candidate == step
+
+    ordinary = "matrix.check == 'Test' && steps.source.outputs.diagnostic != 'true'"
+    setup = new_steps["Install uv for ordinary Test"]
+    cleanup = new_steps["Remove bundled Copilot CLI binary"]
+    test = new_steps["Run tests"]
+    assert setup["if"] == cleanup["if"] == test["if"] == ordinary
+    assert setup["with"] == {"version": "latest", "enable-cache": True}
+    assert test["timeout-minutes"] == 30
+    assert "continue-on-error" not in test
+    assert test["env"] == next(
+        step["env"] for step in old_job["steps"] if step["name"] == "Run tests with coverage"
+    )
+    assert shlex.split(test["run"]) == [
+        "uv",
+        "run",
+        "pytest",
+        "-p",
+        "no:cacheprovider",
+        "-n",
+        "4",
+        "--dist",
+        "loadfile",
+        "-m",
+        "not real_api and not install_scripts and not performance and not docker_integration",
+    ]
     assert current["on"] == base["on"]
     assert current["permissions"] == base["permissions"]

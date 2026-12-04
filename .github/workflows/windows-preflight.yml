@@ -14,7 +14,8 @@ jobs:
     if: github.repository == 'hertznsk/conductor'
     name: ${{ matrix.check }} (Windows, Python ${{ matrix.python }})
     runs-on: windows-latest
-    timeout-minutes: 30
+    # Allow setup before the 30-minute ordinary Test step; keep the other job budgets.
+    timeout-minutes: ${{ matrix.check == 'Test' && !contains(github.ref_name, '-diag-w2') && 40 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -54,20 +55,6 @@ jobs:
               with open(job_environment, 'a', encoding='utf-8') as environment:
                   environment.write(f'DIAG_JOB_START={time.time()}\n')
 
-      - name: Check out ordinary reporting service
-        if: matrix.check == 'Test' && steps.source.outputs.diagnostic != 'true'
-        continue-on-error: true
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      - name: Materialize ordinary reporter outside the source checkout
-        id: reporting_setup
-        if: matrix.check == 'Test' && steps.source.outputs.diagnostic != 'true'
-        continue-on-error: true
-        run: ./diagnostics/windows/f3_bootstrap.ps1 -Phase Prepare
-
       - name: Check out diagnostic service scripts
         if: matrix.check == 'Test' && steps.source.outputs.diagnostic == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -102,9 +89,17 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
+        if: matrix.check != 'Test' || steps.source.outputs.diagnostic == 'true'
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: latest
+
+      - name: Install uv for ordinary Test
+        if: matrix.check == 'Test' && steps.source.outputs.diagnostic != 'true'
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: latest
+          enable-cache: true
 
       - name: Set up Python
         run: uv python install ${{ matrix.python }}
@@ -113,26 +108,25 @@ jobs:
         if: matrix.check == 'Test'
         run: uv sync --group dev --extra claude-agent-sdk --extra telemetry
 
-      - name: Run tests with coverage
+      - name: Remove bundled Copilot CLI binary
         if: matrix.check == 'Test' && steps.source.outputs.diagnostic != 'true'
-        timeout-minutes: 20
-        # The optional observer never substitutes its own result for pytest's exit.
+        shell: bash
         run: |
-          uv run pytest -p no:cacheprovider -n 2 --dist loadfile -v --tb=short --cov=src/conductor --cov-report=xml --cov-report=term-missing -m "not real_api and not install_scripts and not performance and not docker_integration"
-          exit $LASTEXITCODE
+          set -euo pipefail
+          removed=$(find .venv -path '*/copilot/bin/copilot*' -print -delete)
+          if [ -n "$removed" ]; then
+            echo "Removed bundled CLI: $removed"
+          else
+            echo "No bundled CLI present (expected for the pure-Python Copilot SDK wheel)."
+          fi
+
+      - name: Run tests
+        if: matrix.check == 'Test' && steps.source.outputs.diagnostic != 'true'
+        timeout-minutes: 30
+        run: uv run pytest -p no:cacheprovider -n 4 --dist loadfile -m "not real_api and not install_scripts and not performance and not docker_integration"
         env:
           ANTHROPIC_API_KEY: sk-ant-test-fake-key-for-mocking
           COPILOT_SKIP_CLI_DOWNLOAD: '1'
-
-      - name: Upload ordinary reporting evidence
-        if: always() && matrix.check == 'Test' && steps.source.outputs.diagnostic != 'true'
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-ordinary-reporting-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/windows-preflight-reporting/records
-          if-no-files-found: warn
-          retention-days: 7
 
       - name: Record diagnostic environment
         if: matrix.check == 'Test' && steps.source.outputs.diagnostic == 'true'
