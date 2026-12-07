@@ -481,6 +481,8 @@ class AgentExecutor:
                 When provided, the executor emits an ``agent_prompt_rendered``
                 event with the rendered prompt, then forwards the callback
                 to the provider for SDK-level streaming events.
+            on_dispatch: Callback at the dispatch boundary, owned by the backend
+                when there is one, otherwise invoked just before the provider call.
             continuation_state: Optional provider-specific state from a
                 completed run. When not ``None``, the prompt template, the
                 workspace-instructions preamble, and the eager skill
@@ -726,6 +728,8 @@ class AgentExecutor:
         async def execute_provider() -> AgentOutput:
             if self.provider is None:
                 raise ConfigurationError("Remote executor cannot execute an agent on the host.")
+            if execution_backend is None and on_dispatch is not None:
+                on_dispatch()
             return await self.provider.execute(
                 agent=agent,
                 context=context,
