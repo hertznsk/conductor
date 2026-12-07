@@ -12,6 +12,7 @@ Tests cover:
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,6 +25,7 @@ from conductor.config.schema import (
     OutputField,
     RouteDef,
     RuntimeConfig,
+    ScriptStepDef,
     WorkflowConfig,
     WorkflowDef,
 )
@@ -35,6 +37,42 @@ from conductor.engine.workflow import WorkflowEngine
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
 from conductor.exceptions import CheckpointError, ProviderError, TemplateError
 from conductor.providers.copilot import CopilotProvider
+
+
+async def test_resume_uses_saved_base_and_fresh_run_recaptures_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: resume reads from the original base; a fresh run or direct resume does not.
+    original = tmp_path / "original base"
+    ambient = tmp_path / "ambient"
+    for folder, marker in ((original, "saved"), (ambient, "fresh")):
+        folder.mkdir()
+        (folder / "marker").write_text(marker, encoding="utf-8")
+    wf = _write_workflow(tmp_path)
+    config = WorkflowConfig(
+        workflow=WorkflowDef(name="resume-base", entry_point="read"),
+        agents=[
+            ScriptStepDef(
+                name="read",
+                command=sys.executable,
+                args=["-c", "from pathlib import Path; print(Path('marker').read_text())"],
+                routes=[RouteDef(to="$end")],
+            )
+        ],
+        output={"marker": "{{ read.output.stdout | trim }}"},
+    )
+    saved = CheckpointManager.save_checkpoint(
+        wf, WorkflowContext(), LimitEnforcer(), "read", None, {}, working_dir_base=original
+    )
+    assert saved is not None
+    checkpoint = CheckpointManager.load_checkpoint(saved)
+    engine = WorkflowEngine(config, workflow_path=wf)
+    monkeypatch.chdir(ambient)
+    assert await engine.resume("read", checkpoint=checkpoint) == {"marker": "saved"}
+    assert await engine.run({}) == {"marker": "fresh"}
+    monkeypatch.chdir(original)
+    assert await engine.resume("read") == {"marker": "saved"}
+
 
 # ---------------------------------------------------------------------------
 # Fixtures

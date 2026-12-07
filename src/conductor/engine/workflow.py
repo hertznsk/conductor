@@ -51,12 +51,18 @@ from conductor.engine.checkpoint import (
     CheckpointData,
     CheckpointManager,
     CheckpointTrigger,
+    parse_working_dir_base,
+    require_checkpoint_version,
 )
 from conductor.engine.context import WorkflowContext
 from conductor.engine.execution_resolution import ExecutionResolver, ExecutionResolverSession
 from conductor.engine.guidance import GuidanceChannel
 from conductor.engine.limits import LimitEnforcer
-from conductor.engine.local_workspace import LocalWorkspacePathMapper, checked_live_directory
+from conductor.engine.local_workspace import (
+    LocalWorkspacePathMapper,
+    checked_live_directory,
+    oci_logical_directory,
+)
 from conductor.engine.mcp_entry import McpStepEntry
 from conductor.engine.pricing import ModelPricing, provider_pricing_host
 from conductor.engine.realm_credentials import resolve_realm_credentials
@@ -498,6 +504,10 @@ is allowed rather than blocking a call.
 """
 
 
+class _AmbientCwdMismatch(ExecutionError):
+    """The primary cannot run in the workflow's captured working directory."""
+
+
 class _McpStepRuntimeCheckError(ExecutionError):
     """Authored mcp-step runtime-check failure.
 
@@ -801,6 +811,8 @@ class WorkflowEngine:
                 "Sub-workflows cannot declare workflow.workspace; the root policy applies."
             )
         self.skip_gates = skip_gates
+        if workflow_path is not None and not workflow_path.is_absolute():
+            workflow_path = workflow_path.absolute()
         self.workflow_path = workflow_path
         self._oci_files = oci_files
         self._oci_provider_override = oci_provider_override
@@ -1133,6 +1145,32 @@ class WorkflowEngine:
         namespace = Path(directory).relative_to(binding.work_root).as_posix()
         return LocalWorkspacePathMapper(binding, namespace)
 
+    def _local_invocation_context(
+        self, context: dict[str, Any], mapper: LocalWorkspacePathMapper
+    ) -> dict[str, Any]:
+        if self.workflow_path is None or "workflow" not in context:
+            return context
+        directory = Path(mapper(None))
+        return {
+            **context,
+            "workflow": {
+                **context["workflow"],
+                "dir": str(directory),
+                "file": str(directory / self.workflow_path.name),
+            },
+        }
+
+    def _agent_invocation_context(
+        self, context: dict[str, Any], realm: AgentRealm | None
+    ) -> dict[str, Any]:
+        if realm is not None and realm.name == "docker":
+            return self._docker_invocation_context(context)
+        if self._oci_files is None and realm is not None and realm.binding is not None:
+            return self._local_invocation_context(
+                context, self._local_workspace_mapper(realm.binding)
+            )
+        return context
+
     def _oci_live_root(self) -> Path | None:
         binding = self._local_workspace_binding()
         if binding is not None:
@@ -1140,12 +1178,15 @@ class WorkflowEngine:
         copy = self._execution_session.oci_work_copy
         return Path(copy.name) / "work" if copy is not None else None
 
-    def _oci_directory(self, rendered: str | None, *, docker: bool = False) -> str:
+    def _oci_directory(
+        self, rendered: str | None, *, docker: bool = False, working_directory: bool = False
+    ) -> str:
         """Translate only typed directory fields using the current workflow's projection."""
         assert self._oci_files is not None and self.workflow_path is not None
         tree = self._oci_files.source.store_path / "tree"
         live = self._oci_live_root()
-        base = self.workflow_path.parent.relative_to(tree)
+        source = self._oci_files.entrypoint if working_directory else self.workflow_path
+        base = source.parent.relative_to(tree)
         logical = base
         if rendered is not None:
             if not rendered.strip() or "\0" in rendered or rendered.startswith("~"):
@@ -1164,9 +1205,7 @@ class WorkflowEngine:
                         raise ConfigurationError("OCI execution directory is outside its tree.")
                 else:
                     logical = base / path
-        logical = Path(os.path.normpath(logical))
-        if logical.anchor or ".." in logical.parts:
-            raise ConfigurationError("OCI execution directory escapes its tree.")
+        logical = oci_logical_directory(logical)
         if docker:
             # Generated directories exist only in the live container workspace, so the
             # immutable CAS is not an existence oracle here. Agent realms validate the
@@ -1180,16 +1219,28 @@ class WorkflowEngine:
         return checked_live_directory(live, PurePosixPath(logical.as_posix()))
 
     def _oci_container_directory(self, rendered: str | None) -> str:
-        assert self._oci_files is not None
-        path = Path(self._oci_directory(rendered, docker=True))
-        logical = path.relative_to(self._oci_files.source.store_path / "tree")
-        return (PurePosixPath("/workspace") / logical.as_posix()).as_posix()
+        from conductor.execution.docker_paths import VerifiedDockerDirectory
 
-    def _oci_container_context(self, context: dict[str, Any]) -> dict[str, Any]:
-        if self._oci_files is None or self.workflow_path is None:
+        assert self._oci_files is not None
+        path = Path(self._oci_directory(rendered, docker=True, working_directory=True))
+        logical = path.relative_to(self._oci_files.source.store_path / "tree")
+        container = PurePosixPath("/workspace") / logical.as_posix()
+        return VerifiedDockerDirectory(container.as_posix())
+
+    def _docker_invocation_context(self, context: dict[str, Any]) -> dict[str, Any]:
+        from conductor.execution.docker_paths import docker_source_paths
+
+        bundle = self._execution_session.run_bundle
+        if bundle is None or self.workflow_path is None or "workflow" not in context:
             return context
-        logical = self._oci_files.owner(self.workflow_path).removeprefix("tree/")
-        path = PurePosixPath("/workspace") / logical
+        if self._oci_files is not None:
+            logical = self._oci_files.owner(self.workflow_path).removeprefix("tree/")
+            path = PurePosixPath("/workspace") / logical
+        else:
+            candidates = docker_source_paths(self.workflow_path, bundle)
+            if not candidates:
+                raise ConfigurationError("Docker workflow is outside the staged run bundle.")
+            path = PurePosixPath(candidates[0])
         return {
             **context,
             "workflow": {**context["workflow"], "file": str(path), "dir": str(path.parent)},
@@ -1288,6 +1339,9 @@ class WorkflowEngine:
                         child = workflow.relative_to(source_path).as_posix()
                         dispatch_key = f"{namespace}/{child}::{step_key}"
                         break
+            resolved_cwd = _map_working_dir(
+                resolved_cwd if resolved_cwd is not None else ".", bundle.root
+            )
             key: _McpStepPoolKey = (
                 server_name,
                 "docker",
@@ -1295,7 +1349,7 @@ class WorkflowEngine:
                 placement.model_dump_json(),
                 lease.lease_id,
                 lease.incarnation,
-                _map_working_dir(resolved_cwd, bundle.root),
+                resolved_cwd,
             )
         else:
             assert resolved_cwd is not None
@@ -1594,6 +1648,45 @@ class WorkflowEngine:
                 except Exception as e:  # noqa: BLE001 - cleanup must not mask the run outcome
                     logger.warning("Error closing MCP manager for %s: %s", key, e)
 
+    def _selected_working_dir(self, step_value: str | None = None) -> str | None:
+        return step_value if step_value is not None else self.config.workflow.runtime.working_dir
+
+    def _ordinary_local_directory(self, rendered: str | None, *, expand_user: bool) -> str:
+        """Resolve a rendered path against the root run's captured host directory."""
+        base = self._execution_session.working_dir_base
+        if rendered is None:
+            return str(base)
+        if not expand_user:
+            # Scripts pass the path to the OS without collapsing symlink/.. components.
+            return os.path.join(base, rendered)
+        return os.path.normpath(base / Path(rendered).expanduser())
+
+    def _script_local_directory(self, rendered: str | None) -> str:
+        if rendered is not None and not rendered.strip():
+            raise ExecutionError("Script working_dir rendered to an empty string")
+        resolved = self._ordinary_local_directory(rendered, expand_user=False)
+        if not Path(resolved).is_dir():
+            raise ExecutionError(
+                f"Script working_dir '{resolved}' does not exist or is not a directory"
+            )
+        if os.name == "posix" and not os.access(
+            resolved, os.X_OK, effective_ids=os.access in os.supports_effective_ids
+        ):
+            raise ExecutionError(f"Script working_dir '{resolved}' is not searchable")
+        return resolved
+
+    def _uses_ordinary_agent_cwd(self, agent: AgentDef, realm: AgentRealm | None) -> bool:
+        if realm is not None or self._oci_files is not None:
+            return False
+        if self._registry is not None:
+            return self._registry.provider_type_for(agent) != "aca"
+        capabilities = getattr(type(self._single_provider), "CAPABILITIES", None)
+        if capabilities is not None and not capabilities.working_dir:
+            from conductor.providers.aca import AcaRuntimeProvider
+
+            return not isinstance(self._single_provider, AcaRuntimeProvider)
+        return True
+
     def _resolve_agent_directory(
         self,
         agent: AgentDef,
@@ -1603,6 +1696,7 @@ class WorkflowEngine:
         raw: str,
         mapper: Callable[[str | None], str] | None = None,
         check_host_directory: bool = True,
+        ordinary_local_cwd: bool = False,
     ) -> str:
         """Render and absolutize one authored directory value.
 
@@ -1610,9 +1704,9 @@ class WorkflowEngine:
         Shared by ``working_dir`` and ``settings_dir`` so the two cannot drift
         apart: the raw value is Jinja-rendered against the per-agent context
         (so templates such as ``{{ item }}`` in for-each work at either
-        level), then ``~``-expanded, made absolute against the workflow
-        file's directory (falling back to the process cwd), and lexically
-        normalised with :func:`os.path.normpath` (``resolve()`` is
+        level), then ``~``-expanded, made absolute against the captured run cwd
+        for ordinary Local ``working_dir`` or the workflow directory otherwise,
+        and lexically normalised with :func:`os.path.normpath` (``resolve()`` is
         deliberately not used so symlink aliases stay distinct).
 
         Generic Docker working directories are checked by the backend rather
@@ -1651,11 +1745,14 @@ class WorkflowEngine:
             )
         if mapper is not None:
             return mapper(rendered)
-        path = Path(rendered).expanduser()
-        if not path.is_absolute():
-            base = self._workflow_dir if self._workflow_dir is not None else Path.cwd()
-            path = base / path
-        resolved = os.path.normpath(path)
+        if ordinary_local_cwd:
+            resolved = self._ordinary_local_directory(rendered, expand_user=True)
+        else:
+            path = Path(rendered).expanduser()
+            if not path.is_absolute():
+                base = self._workflow_dir if self._workflow_dir is not None else Path.cwd()
+                path = base / path
+            resolved = os.path.normpath(path)
 
         if check_host_directory and not Path(resolved).is_dir():
             raise ExecutionError(
@@ -1693,29 +1790,50 @@ class WorkflowEngine:
         narrower target repository's skills.
         """
         update: dict[str, Any] = {}
-        mapper: Callable[[str | None], str] | None = (
+        local_mapper = (
             self._local_workspace_mapper(realm.binding)
-            if realm is not None and realm.binding is not None
+            if self._oci_files is None and realm is not None and realm.binding is not None
             else None
         )
+        mapper: Callable[[str | None], str] | None = local_mapper
+        cwd_mapper: Callable[[str | None], str] | None = None
+        cwd_context = agent_context
+        raw = self._selected_working_dir(agent.working_dir)
+        docker = realm is not None and realm.name == "docker"
+        if docker:
+            cwd_context = self._docker_invocation_context(agent_context)
         if self._oci_files is not None:
-            docker = realm is not None and realm.name == "docker"
             mapper = partial(self._oci_directory, docker=docker)
+            cwd_mapper = (
+                self._oci_container_directory
+                if docker
+                else partial(self._oci_directory, working_directory=True)
+            )
+        elif docker:
+            # Keep authored spelling until Docker distinguishes container paths from host ~.
+            def docker_agent_cwd(value: str | None) -> str:
+                return value if value is not None else "."
 
-        raw = agent.working_dir
-        if raw is None:
-            raw = self.config.workflow.runtime.working_dir
+            cwd_mapper = docker_agent_cwd
+        elif local_mapper is not None:
+            cwd_context = self._local_invocation_context(agent_context, local_mapper)
+            cwd_mapper = partial(
+                local_mapper.map_working_directory,
+                from_template=raw is not None and is_jinja_template(raw),
+            )
+
         if raw is not None:
             update["working_dir"] = self._resolve_agent_directory(
                 agent,
-                agent_context,
+                cwd_context,
                 field="working_dir",
                 raw=raw,
-                mapper=mapper,
+                mapper=cwd_mapper,
                 check_host_directory=realm is None or realm.name != "docker",
+                ordinary_local_cwd=self._uses_ordinary_agent_cwd(agent, realm),
             )
-        elif mapper is not None:
-            update["working_dir"] = mapper(None)
+        elif cwd_mapper is not None:
+            update["working_dir"] = cwd_mapper(None)
 
         if agent.settings_dir is not None:
             if self._oci_files is not None and realm is not None and realm.name == "docker":
@@ -1727,6 +1845,88 @@ class WorkflowEngine:
         if not update:
             return agent
         return agent.model_copy(update=update)
+
+    def _ordinary_agent_for_dispatch(
+        self, agent: AgentDef, executor: AgentExecutor, realm: AgentRealm | None
+    ) -> AgentDef:
+        """Apply the captured cwd only to a primary agent using ordinary Local."""
+        if not self._uses_ordinary_agent_cwd(agent, realm):
+            return agent
+        capabilities = getattr(type(executor.provider), "CAPABILITIES", None)
+        if capabilities is None:
+            return agent
+        if not capabilities.working_dir:
+            if agent.working_dir is not None:
+                raise ExecutionError(
+                    f"Agent '{agent.name}': provider does not support working_dir",
+                    agent_name=agent.name,
+                )
+            guard = self._ambient_cwd_guard(agent, executor)
+            if guard is not None:
+                guard()
+            return agent
+        if agent.working_dir is None:
+            cwd = self._execution_session.working_dir_base
+            if not cwd.is_dir():
+                raise ExecutionError(
+                    f"Agent '{agent.name}': run working_dir '{cwd}' "
+                    "does not exist or is not a directory",
+                    agent_name=agent.name,
+                )
+            return agent.model_copy(update={"working_dir": str(cwd)})
+        return agent
+
+    def _ambient_cwd_guard(
+        self, agent: AgentDef, executor: AgentExecutor
+    ) -> Callable[[], None] | None:
+        capabilities = getattr(type(executor.provider), "CAPABILITIES", None)
+        if agent.working_dir is not None or capabilities is None or capabilities.working_dir:
+            return None
+
+        from conductor.providers.hermes import HermesProvider
+
+        if not isinstance(executor.provider, HermesProvider):
+            return None
+        base = self._execution_session.working_dir_base
+
+        def check() -> None:
+            if Path.cwd() != base:
+                raise _AmbientCwdMismatch(
+                    f"Agent '{agent.name}': ambient cwd changed and provider cannot apply "
+                    "the run's working_dir",
+                    agent_name=agent.name,
+                )
+
+        return check
+
+    def _primary_dispatch_kwargs(
+        self,
+        agent: AgentDef,
+        executor: AgentExecutor,
+        realm: AgentRealm | None,
+        validation_cycle: AgentValidationCycle | None = None,
+        *,
+        continue_remote: bool = False,
+    ) -> _RealmKwargs:
+        if self._uses_ordinary_agent_cwd(agent, realm):
+            guard = self._ambient_cwd_guard(agent, executor)
+            if guard is not None:
+                return {"on_dispatch": guard}
+        return _realm_kwargs(realm, validation_cycle, continue_remote=continue_remote)
+
+    def _agent_event_working_dir(
+        self, authored: AgentDef, resolved: AgentDef, realm: AgentRealm | None
+    ) -> str | None:
+        raw = self._selected_working_dir(authored.working_dir)
+        if (realm is not None and realm.name not in {"local", "docker"}) or (
+            realm is None
+            and self._oci_files is None
+            and not self._uses_ordinary_agent_cwd(authored, realm)
+        ):
+            return resolved.working_dir
+        if raw is None or is_jinja_template(raw) or "{#" in raw:
+            return None
+        return raw if realm is not None and realm.name == "docker" else resolved.working_dir
 
     def _build_pricing_overrides(self) -> dict[str, ModelPricing] | None:
         """Build pricing overrides from workflow cost configuration.
@@ -2641,23 +2841,35 @@ class WorkflowEngine:
             if isinstance(backend, LocalRunnerBackend) and lease is not None
             else None
         )
-        mapper: Callable[[str | None], str] | None = (
-            self._local_workspace_mapper(binding) if binding is not None else None
-        )
+        raw_cwd = self._selected_working_dir(agent.working_dir)
+        mapper: Callable[[str | None], str] | None = None
+        if backend_name == "docker":
+            context = self._docker_invocation_context(context)
         if self._oci_files is not None:
             mapper = (
-                self._oci_container_directory if backend_name == "docker" else self._oci_directory
+                self._oci_container_directory
+                if backend_name == "docker"
+                else partial(self._oci_directory, working_directory=True)
             )
-            if backend_name == "docker":
-                context = self._oci_container_context(context)
-        if binding is not None or self._oci_files is not None:
-            agent = agent.model_copy(
-                update={
-                    "working_dir": agent.working_dir
-                    if agent.working_dir is not None
-                    else self.config.workflow.runtime.working_dir
-                }
+        elif backend_name == "docker" and self._execution_session.run_bundle is not None:
+            from conductor.execution.docker import _map_working_dir
+
+            root = self._execution_session.run_bundle.root
+            raw_cwd = "." if raw_cwd is None else raw_cwd
+            mapper = partial(_map_working_dir, root=root)
+        elif binding is not None:
+            local_mapper = self._local_workspace_mapper(binding)
+            context = self._local_invocation_context(context, local_mapper)
+            mapper = partial(
+                local_mapper.map_working_directory,
+                from_template=raw_cwd is not None and is_jinja_template(raw_cwd),
             )
+        if mapper is not None or backend_name == "local":
+            if raw_cwd == "":
+                raise ExecutionError("Script working_dir cannot be empty", agent_name=agent.name)
+            if mapper is None:
+                mapper = self._script_local_directory
+            agent = agent.model_copy(update={"working_dir": raw_cwd})
         attempt_id = self._in_flight_attempts.get(agent.name)
         if attempt_id is None and (
             binding is not None or self._workspace_persistence() is not None
@@ -3032,7 +3244,7 @@ class WorkflowEngine:
             raise ExecutionError("Resolved backend does not support direct stdio MCP")
         docker = backend_name == "docker"
         if docker:
-            agent_context = self._oci_container_context(agent_context)
+            agent_context = self._docker_invocation_context(agent_context)
 
         iteration = self.limits.get_agent_execution_count(agent.name) + 1
         start = _time.time()
@@ -3079,12 +3291,8 @@ class WorkflowEngine:
                     agent_name=agent.name,
                 )
 
-            # Resolve the server process cwd under THIS execution's context,
-            # by the same rules as _resolve_agent_working_dir (render Jinja
-            # -> expanduser -> normpath against the workflow dir -> existence
-            # check). Per-step working_dir is forbidden by the schema, so
-            # only the runtime-level value renders.
-            raw_cwd = self.config.workflow.runtime.working_dir
+            # Per-step working_dir is forbidden by the schema for direct MCP.
+            raw_cwd = self._selected_working_dir()
             binding = None if docker else self._local_workspace_binding()
             if self._oci_files is not None:
                 rendered_cwd = (
@@ -3093,28 +3301,31 @@ class WorkflowEngine:
                 resolved_cwd = (
                     self._oci_container_directory(rendered_cwd)
                     if docker
-                    else self._oci_directory(rendered_cwd)
+                    else self._oci_directory(rendered_cwd, working_directory=True)
                 )
             elif docker:
                 resolved_cwd = (
                     self.renderer.render(raw_cwd, agent_context) if raw_cwd is not None else None
                 )
             elif binding is not None:
+                local_mapper = self._local_workspace_mapper(binding)
+                agent_context = self._local_invocation_context(agent_context, local_mapper)
                 rendered_cwd = (
                     self.renderer.render(raw_cwd, agent_context) if raw_cwd is not None else None
                 )
-                resolved_cwd = self._local_workspace_mapper(binding)(rendered_cwd)
-            elif raw_cwd is None:
-                resolved_cwd = os.path.normpath(
-                    str(self._workflow_dir) if self._workflow_dir is not None else os.getcwd()
+                resolved_cwd = local_mapper.map_working_directory(
+                    rendered_cwd, from_template=raw_cwd is not None and is_jinja_template(raw_cwd)
                 )
             else:
-                rendered_cwd = self.renderer.render(raw_cwd, agent_context)
-                cwd_path = Path(rendered_cwd).expanduser()
-                if not cwd_path.is_absolute():
-                    base = self._workflow_dir if self._workflow_dir is not None else Path.cwd()
-                    cwd_path = base / cwd_path
-                resolved_cwd = os.path.normpath(cwd_path)
+                rendered_cwd = (
+                    self.renderer.render(raw_cwd, agent_context) if raw_cwd is not None else None
+                )
+                if rendered_cwd is not None and not rendered_cwd.strip():
+                    raise _McpStepRedactedCheckError(
+                        f"MCP step '{agent.name}': runtime working_dir rendered to an empty string",
+                        agent_name=agent.name,
+                    )
+                resolved_cwd = self._ordinary_local_directory(rendered_cwd, expand_user=True)
                 if not Path(resolved_cwd).is_dir():
                     # Redacted on purpose: resolved_cwd and raw_cwd are
                     # Jinja-rendered from the execution context and can carry
@@ -4613,6 +4824,7 @@ class WorkflowEngine:
                 environment=session.environment,
                 oci_files=files,
                 root_provider_settings=session.root_provider_settings,
+                _oci_root_workspace=self.config.workflow.workspace,
             )
             names.update(profile.backend for profile in manifest.profiles.values())
             session.note_participants(config, manifest)
@@ -4913,6 +5125,10 @@ class WorkflowEngine:
             MaxIterationsError: If max iterations limit is exceeded.
             TimeoutError: If timeout limit is exceeded.
         """
+        base = None
+        if checkpoint is not None:
+            require_checkpoint_version(checkpoint.version, checkpoint.file_path)
+            base = parse_working_dir_base(checkpoint.working_dir_base)
         source = self.oci_identity
         checkpoint_source = checkpoint.workflow_source if checkpoint is not None else None
         if source != checkpoint_source or (
@@ -4921,7 +5137,7 @@ class WorkflowEngine:
             raise CheckpointError("OCI resume requires a checkpoint for the verified source.")
 
         if self._subworkflow_depth == 0:
-            self._execution_session.begin_generation()
+            self._execution_session.begin_generation(base)
             self._execution_session.root_task = asyncio.current_task()
             self._pending_terminal_event = None
             self._pending_checkpoint_error = None
@@ -5397,6 +5613,7 @@ class WorkflowEngine:
             run_id=self._run_id,
             event_log_path=self._run_context.log_file,
             trigger=trigger,
+            working_dir_base=self._execution_session.working_dir_base,
             redactor=self._execution_session.redactor,
             workspace=(
                 {
@@ -7173,9 +7390,9 @@ class WorkflowEngine:
             await self._execution_session.invoke(
                 executor.execute(
                     agent,
-                    agent_context,
+                    self._agent_invocation_context(agent_context, realm),
                     guidance_section=new_guidance_section,
-                    **_realm_kwargs(realm),
+                    **self._primary_dispatch_kwargs(agent, executor, realm),
                 )
             ),
             False,
@@ -7299,13 +7516,15 @@ class WorkflowEngine:
             new_output = await self._execution_session.invoke(
                 executor.execute(
                     agent,
-                    agent_context,
+                    self._agent_invocation_context(agent_context, realm),
                     guidance_section=guidance_section,
-                    **_realm_kwargs(realm),
+                    **self._primary_dispatch_kwargs(agent, executor, realm),
                 )
             )
             return new_output
 
+        except _AmbientCwdMismatch:
+            raise
         except Exception:
             logger.warning(
                 "Dialog handling failed for '%s', using original output",
@@ -7352,11 +7571,11 @@ class WorkflowEngine:
                 agent,
                 executor.execute(
                     agent,
-                    agent_context,
+                    self._agent_invocation_context(agent_context, realm),
                     guidance_section=guidance_section,
                     event_callback=event_callback,
                     interrupt_signal=interrupt_signal,
-                    **_realm_kwargs(realm, cycle),
+                    **self._primary_dispatch_kwargs(agent, executor, realm, cycle),
                 ),
             )
 
@@ -7478,7 +7697,9 @@ class WorkflowEngine:
                     event_callback(event_type, data)
 
         try:
-            primary_prompt = executor.render_prompt(agent, agent_context)
+            primary_prompt = executor.render_prompt(
+                agent, self._agent_invocation_context(agent_context, realm)
+            )
         except Exception:
             primary_prompt = agent.prompt
 
@@ -7517,10 +7738,11 @@ class WorkflowEngine:
         else:
 
             def grader_spec(grader: AgentDef, prompt: str) -> AgentSpec:
+                # Grader construction validates cwd as a plain string.
                 grader_agent = (
                     grader.model_copy(update={"sandbox": agent.sandbox})
                     if realm.name == "aca"
-                    else grader
+                    else grader.model_copy(update={"working_dir": agent.working_dir})
                 )
                 return replace(
                     executor.build_realm_spec(
@@ -7620,7 +7842,7 @@ class WorkflowEngine:
         async def rerun(remote: bool) -> AgentOutput:
             return await executor.execute(
                 agent,
-                agent_context,
+                self._agent_invocation_context(agent_context, realm),
                 guidance_section=(
                     feedback.lstrip()
                     if remote or continuation_state is not None
@@ -7629,7 +7851,9 @@ class WorkflowEngine:
                 continuation_state=continuation_state,
                 interrupt_signal=self._interrupt_event,
                 event_callback=event_callback,
-                **_realm_kwargs(realm, validation_cycle, continue_remote=remote),
+                **self._primary_dispatch_kwargs(
+                    agent, executor, realm, validation_cycle, continue_remote=remote
+                ),
             )
 
         async def correct() -> AgentOutput | None:
@@ -7651,7 +7875,7 @@ class WorkflowEngine:
 
         try:
             new_output = await self._execute_with_agent_timeout(agent, correct())
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, _AmbientCwdMismatch):
             raise
         except Exception as exc:
             # The re-run hit a real failure (provider error, agent timeout, or
@@ -7998,8 +8222,6 @@ class WorkflowEngine:
                             self._agent_realm(agent.name) if isinstance(agent, AgentDef) else None
                         )
                         if isinstance(agent, AgentDef):
-                            if agent_realm is not None and agent_realm.name == "docker":
-                                agent_context = self._oci_container_context(agent_context)
                             resolved_agent = self._resolve_agent_working_dir(
                                 agent, agent_context, agent_realm
                             )
@@ -8031,8 +8253,10 @@ class WorkflowEngine:
                                 else None
                             ),
                         }
-                        if resolved_agent is not None:
-                            started_payload["working_dir"] = resolved_agent.working_dir
+                        if isinstance(agent, AgentDef) and resolved_agent is not None:
+                            started_payload["working_dir"] = self._agent_event_working_dir(
+                                agent, resolved_agent, agent_realm
+                            )
                             if agent_realm is not None:
                                 started_payload["execution_backend"] = agent_realm.name
                                 started_payload["realm_image"] = agent_realm.image
@@ -8932,6 +9156,9 @@ class WorkflowEngine:
                         try:
                             executor = await self._get_executor_for_agent(
                                 resolved_agent, agent_realm
+                            )
+                            resolved_agent = self._ordinary_agent_for_dispatch(
+                                resolved_agent, executor, agent_realm
                             )
                             guidance_section = self.context.get_guidance_prompt_section()
                             event_callback = self._make_event_callback(agent.name)
@@ -10132,20 +10359,17 @@ class WorkflowEngine:
                         "in a parallel group"
                     )
                 realm = self._agent_realm(agent.name)
-                if realm is not None and realm.name == "docker":
-                    agent_context = self._oci_container_context(agent_context)
                 resolved_agent = self._resolve_agent_working_dir(agent, agent_context, realm)
 
-                # LLM-only per-member start event: emitted only here (after the
-                # per-agent resolution) so ``working_dir`` is the resolved value;
-                # the pre-context envelope ``parallel_started`` stays unchanged.
+                # The per-member event can report a literal working_dir; the
+                # pre-context parallel_started envelope stays unchanged.
                 event_provider = self._provider_name_for(resolved_agent)
                 self._emit(
                     "parallel_agent_started",
                     {
                         "group_name": parallel_group.name,
                         "agent_name": agent.name,
-                        "working_dir": resolved_agent.working_dir,
+                        "working_dir": self._agent_event_working_dir(agent, resolved_agent, realm),
                         **self._agent_attempt_field(
                             resolved_agent, f"{parallel_group.name}.{agent.name}"
                         ),
@@ -10164,6 +10388,7 @@ class WorkflowEngine:
 
                 # Execute agent (get executor for multi-provider support)
                 executor = await self._get_executor_for_agent(resolved_agent, realm)
+                resolved_agent = self._ordinary_agent_for_dispatch(resolved_agent, executor, realm)
                 event_callback = self._make_event_callback(agent.name)
                 guidance_section = self.context.get_guidance_prompt_section()
                 output, validated = await self._execute_primary_agent(
@@ -10771,18 +10996,13 @@ class WorkflowEngine:
                 # agent_context so a `{{ item }}` (or `{{ <as_> }}`) template in
                 # the path resolves to this iteration's value.
                 realm = self._agent_realm(inline_agent.name, for_each_group=for_each_group.name)
-                if realm is not None and realm.name == "docker":
-                    agent_context = self._oci_container_context(agent_context)
                 qualified_agent = self._resolve_agent_working_dir(
                     qualified_agent, agent_context, realm
                 )
                 if self._workspace_persistence() is not None:
                     self._mint_attempt(qualified_agent.name)
 
-                # LLM-only per-item start event: emitted only here (after the
-                # per-item resolution) so ``working_dir`` is the resolved value;
-                # the pre-context envelope ``for_each_item_started`` stays
-                # unchanged.
+                # Report cwd metadata separately from the invocation path.
                 event_provider = self._provider_name_for(qualified_agent)
                 self._emit(
                     "for_each_agent_started",
@@ -10796,7 +11016,9 @@ class WorkflowEngine:
                             for_each_group=for_each_group.name,
                         ),
                         "index": index,
-                        "working_dir": qualified_agent.working_dir,
+                        "working_dir": self._agent_event_working_dir(
+                            inline_agent, qualified_agent, realm
+                        ),
                         "settings_dir": qualified_agent.settings_dir,
                         "provider": event_provider,
                         "native_otel_spans_active": self._native_otel_spans_active_for(
@@ -10811,6 +11033,9 @@ class WorkflowEngine:
                 )
 
                 executor = await self._get_executor_for_agent(qualified_agent, realm)
+                qualified_agent = self._ordinary_agent_for_dispatch(
+                    qualified_agent, executor, realm
+                )
 
                 # Item-scoped event callback that tags all streaming events
                 # with the for-each group name + item_key. Wrapper keys are

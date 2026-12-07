@@ -739,9 +739,11 @@ def _require_managed_local_consumer(
     key: str,
     step: ExecutableStepBase,
     config: WorkflowConfig,
+    *,
+    oci_base: Path | None = None,
 ) -> None:
     """Check effective managed consumers without granting host filesystem access."""
-    from conductor.engine.local_workspace import _logical_directory
+    from conductor.engine.local_workspace import _logical_directory, oci_logical_directory
     from conductor.providers.capabilities import get_capabilities
     from conductor.templating import is_jinja_template
 
@@ -758,16 +760,17 @@ def _require_managed_local_consumer(
                 "managed_local_workspace capabilities for retained local execution.",
                 field_path=f"agents.{key}.provider",
             )
-    directories = (
-        [
-            getattr(step, "working_dir", None)
-            if getattr(step, "working_dir", None) is not None
-            else runtime.working_dir,
-            step.settings_dir if isinstance(step, AgentDef) else None,
-        ]
-        if consumer
-        else []
-    )
+    cwd = getattr(step, "working_dir", None)
+    if consumer and cwd is None:
+        cwd = runtime.working_dir
+    if oci_base is not None and cwd is not None:
+        if not is_jinja_template(cwd):
+            if not cwd.strip() or "\0" in cwd or cwd.startswith("~"):
+                raise ConfigurationError("OCI execution requires a portable working directory.")
+            if not Path(cwd).is_absolute():
+                oci_logical_directory(oci_base / cwd)
+        cwd = None
+    directories = (cwd, step.settings_dir if isinstance(step, AgentDef) else None)
     literal = [value for value in directories if value is not None and not is_jinja_template(value)]
     # Relative traversal is decidable even for programmatic configurations. A
     # real source closure supplies the absolute translation provenance below.
@@ -1132,6 +1135,7 @@ def compile_run_manifest(
     _preflight: RunPreflight | None = None,
     root_provider_settings: ProviderSettings | None = None,
     oci_files: OciWorkflowFiles | None = None,
+    _oci_root_workspace: WorkspaceConfig | None = None,
 ) -> ResolvedRunManifest:
     """Compile the run-invariant execution manifest for a workflow configuration.
 
@@ -1253,8 +1257,18 @@ def compile_run_manifest(
                     f"Step '{key}': {backend_name} backend does not support retained workspaces; "
                     "choose a retaining backend or drop persistence."
                 )
-            if backend_name == "local":
-                _require_managed_local_consumer(key, step, config)
+        local_workspace = workspace if workspace is not None else _oci_root_workspace
+        if (
+            backend_name == "local"
+            and local_workspace is not None
+            and local_workspace.persistence != "ephemeral"
+        ):
+            oci_base = (
+                oci_files.entrypoint.parent.relative_to(oci_files.source.store_path / "tree")
+                if oci_files is not None
+                else None
+            )
+            _require_managed_local_consumer(key, step, config, oci_base=oci_base)
         if isinstance(step, ScriptStepDef):
             _require_script_backend_capability(key, backend_name)
             execution = resolve_execution_spec(definition)
