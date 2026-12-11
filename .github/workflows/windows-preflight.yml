@@ -56,7 +56,7 @@ jobs:
                   environment.write(f'DIAG_JOB_START={time.time()}\n')
 
       - name: Check out diagnostic service scripts
-        if: matrix.check == 'Test' && steps.source.outputs.diagnostic == 'true'
+        if: matrix.check == 'Install Scripts' || (matrix.check == 'Test' && steps.source.outputs.diagnostic == 'true')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -82,11 +82,36 @@ jobs:
             Set-Content "$destination/ordinary-workflow.yml" -Encoding utf8
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Stage read-only Install Scripts observer
+        if: matrix.check == 'Install Scripts'
+        shell: pwsh
+        run: |
+          $serviceHead = git -C '.windows-preflight-service' rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $serviceHead -ne $env:GITHUB_SHA) {
+            throw 'Service checkout mismatch.'
+          }
+          Write-Host "Service checkout HEAD: $serviceHead"
+          $observer = Join-Path $env:RUNNER_TEMP 'install-scripts-observer'
+          New-Item -ItemType Directory -Path $observer | Out-Null
+          Copy-Item '.windows-preflight-service/diagnostics/windows/install_scripts_observer.py' $observer
+
       - name: Check out the source commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.source.outputs.sha }}
           persist-credentials: false
+
+      - name: Verify the exact candidate checkout
+        shell: pwsh
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          $sourceHead = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $sourceHead -ne $env:SOURCE_SHA -or
+              $sourceHead -ne '01e19518b3161f7595914f6a271353606c929d67') {
+            throw 'Product checkout mismatch.'
+          }
+          Write-Host "Candidate checkout HEAD: $sourceHead"
 
       - name: Install uv
         if: matrix.check != 'Test' || steps.source.outputs.diagnostic == 'true'
@@ -238,7 +263,12 @@ jobs:
       - name: Run install script tests
         if: matrix.check == 'Install Scripts'
         timeout-minutes: 10
-        run: uv run pytest -p no:cacheprovider -n 0 -m install_scripts -v
+        run: |
+          $env:INSTALL_OBSERVER_PATH = Join-Path $env:RUNNER_TEMP 'install-scripts-observer'
+          $env:PYTEST_PLUGINS = 'install_scripts_observer' + $(if ($env:PYTEST_PLUGINS) { ",$env:PYTEST_PLUGINS" })
+          $env:PYTHONPATH = $env:INSTALL_OBSERVER_PATH + $(if ($env:PYTHONPATH) { ";$env:PYTHONPATH" })
+          uv run pytest -p no:cacheprovider -n 0 -m install_scripts -v
+          exit $LASTEXITCODE
 
       - name: Install into an isolated tool sandbox
         if: matrix.check == 'Web BG Smoke'
