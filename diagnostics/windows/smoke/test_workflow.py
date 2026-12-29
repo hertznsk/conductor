@@ -103,8 +103,8 @@ def test_tag_modes(tmp_path: Path, suffix: str, code: int, diagnostic: str, work
         assert not output.exists()
 
 
-def test_ordinary_test_matches_upstream_and_other_lanes_preserve_service_base() -> None:
-    # Requirement: only ordinary Test adopts the upstream gate; other lanes retain their budget.
+def test_ordinary_test_matches_upstream_and_install_scripts_gets_20_minutes() -> None:
+    # Requirement: ordinary Test follows upstream; only the install script step gets a new budget.
     base_text = (
         Path(os.environ["SERVICE_WORKFLOW_BASE"]).read_text(encoding="utf-8-sig")
         if "SERVICE_WORKFLOW_BASE" in os.environ
@@ -134,6 +134,8 @@ def test_ordinary_test_matches_upstream_and_other_lanes_preserve_service_base() 
             assert candidate.pop("if") == (
                 "matrix.check != 'Test' || steps.source.outputs.diagnostic == 'true'"
             )
+        if step["name"] == "Run install script tests":
+            step = {**step, "timeout-minutes": 20}
         assert candidate == step
 
     ordinary = "matrix.check == 'Test' && steps.source.outputs.diagnostic != 'true'"

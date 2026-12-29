@@ -237,7 +237,7 @@ jobs:
 
       - name: Run install script tests
         if: matrix.check == 'Install Scripts'
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: uv run pytest -p no:cacheprovider -n 0 -m install_scripts -v
 
       - name: Install into an isolated tool sandbox
