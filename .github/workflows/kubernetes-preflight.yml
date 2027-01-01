@@ -1,0 +1,105 @@
+name: Kubernetes Linux preflight
+on:
+  push:
+    tags: ['kubernetes-preflight/*']
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    if: github.repository == 'hertznsk/conductor' && github.event.repository.fork && !github.event.repository.private && github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      candidate: ${{ steps.tag.outputs.candidate }}
+    steps:
+      - id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_REF =~ ^refs/tags/kubernetes-preflight/([0-9a-f]{40})-[0-9]+$ ]]
+          c=${BASH_REMATCH[1]}
+          [[ $c != "$GITHUB_SHA" ]]
+          echo "candidate=$c" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: service
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.tag.outputs.candidate }}
+          path: product
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+          version: latest
+      - name: Locked lint and type check
+        run: |
+          test "$(git -C service rev-parse HEAD)" = "$GITHUB_SHA"
+          bash service/start.sh checks amd64
+
+  kubernetes:
+    needs: checks
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: service
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.checks.outputs.candidate }}
+          path: product
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+          version: latest
+      - id: native
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(git -C service rev-parse HEAD)" = "$GITHUB_SHA"
+          bash service/start.sh kind "$ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kind-${{ needs.checks.outputs.candidate }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
+          path: ${{ steps.native.outputs.xml }}
+          if-no-files-found: error
+          retention-days: 7
+
+  docker:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: service
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.checks.outputs.candidate }}
+          path: product
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+          version: latest
+      - name: Verify VM and run three Docker cases
+        run: |
+          test "$(git -C service rev-parse HEAD)" = "$GITHUB_SHA"
+          bash service/start.sh docker amd64
