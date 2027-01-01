@@ -4,7 +4,13 @@ lane=$1 arch=$2
 stage=daemon
 report_failure() {
     local rc=$?
-    if (( rc )); then echo "::error::Failed stage=$stage rc=$rc"; fi
+    if (( rc )); then
+        if [[ $lane == kind && $stage == pytest ]]; then
+            timeout -k 1 5 python3 -IB ../service/diagnose.py 2>/dev/null ||
+                echo "kind diagnostics unavailable"
+        fi
+        echo "::error::Failed stage=$stage rc=$rc"
+    fi
 }
 trap report_failure EXIT
 if [[ $lane != checks ]]; then
@@ -42,7 +48,7 @@ stage=freshness
 touch "$D/started"
 stage=pytest
 if [[ $lane == kind ]]; then
-    timeout -s INT -k 90 48m uv run --locked --extra kubernetes --extra telemetry pytest -p no:cacheprovider -n 0 -vv -m kubernetes_integration tests/test_execution/test_kubernetes_integration.py --log-level=INFO --junitxml="$D/kind.xml" >/dev/null 2>&1
+    timeout -s INT -k 90 48m uv run --locked --extra kubernetes --extra telemetry pytest -p no:cacheprovider -n 0 -vv -m kubernetes_integration tests/test_execution/test_kubernetes_integration.py --log-level=INFO --junitxml="$D/kind.xml" >"$D/kind.log" 2>&1
 else
     timeout -s INT -k 60 20m uv run --locked --extra kubernetes --extra telemetry pytest -p no:cacheprovider -n 0 -vv -m docker_integration tests/test_execution/test_docker_integration.py -k 'spike2 or staging_image_without_command_defaults or oci_docker_step_uses_working_dir' --junitxml="$D/docker.xml" >/dev/null 2>&1
 fi
