@@ -1,10 +1,10 @@
-name: Windows preflight
-run-name: ${{ contains(github.ref_name, '-diag-w2') && 'TARGETED_QA_PROFILE' || 'Windows preflight' }} (${{ github.ref_name }})
+name: Windows Kubernetes checks
+run-name: Windows Kubernetes checks (${{ github.ref_name }})
 
 on:
   push:
     tags:
-      - 'windows-preflight/*'
+      - 'windows-kubernetes-check/*'
 
 permissions:
   contents: read
@@ -12,75 +12,23 @@ permissions:
 jobs:
   windows:
     if: github.repository == 'hertznsk/conductor'
-    name: ${{ matrix.check }} (Windows, Python ${{ matrix.python }})
     runs-on: windows-latest
-    # Allow setup before the 30-minute ordinary Test step; keep the other job budgets.
-    timeout-minutes: ${{ matrix.check == 'Test' && !contains(github.ref_name, '-diag-w2') && 40 || 30 }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - check: Test
-            python: '3.13'
-          - check: Install Scripts
-            python: '3.12'
-          - check: Web BG Smoke
-            python: '3.12'
-
+    timeout-minutes: 15
     steps:
       - name: Read source commit from run tag
         id: source
         shell: python
-        env:
-          TARGETED_QA_PROFILE: '1'
         run: |
           import os
           import re
-          import time
+
           target = re.fullmatch(
-              r'^windows-preflight/([0-9a-f]{40})-([0-9]+)(?:-diag-w([12])(-tail)?)?$',
-              os.environ['GITHUB_REF_NAME'],
+              r'windows-kubernetes-check/([0-9a-f]{40})-[0-9]+', os.environ['GITHUB_REF_NAME']
           )
           if target is None:
-              raise SystemExit('Expected windows-preflight/<SHA>-<digits>[-diag-w1|-diag-w2].')
-          if target[4]:
-              raise SystemExit('The -tail suffix is reserved and is not enabled.')
-          if target[3] and os.environ.get('TARGETED_QA_PROFILE') == '1' and target[3] != '2':
-              raise SystemExit('TARGETED_QA_PROFILE requires -diag-w2.')
+              raise SystemExit('Expected windows-kubernetes-check/<SHA>-<digits>.')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               output.write(f'sha={target[1]}\n')
-              output.write(f'diagnostic={str(target[3] is not None).lower()}\n')
-              output.write(f'workers={target[3] or "2"}\n')
-          if target[3] and (job_environment := os.environ.get('GITHUB_ENV')):
-              with open(job_environment, 'a', encoding='utf-8') as environment:
-                  environment.write(f'DIAG_JOB_START={time.time()}\n')
-
-      - name: Check out diagnostic service scripts
-        if: matrix.check == 'Test' && steps.source.outputs.diagnostic == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          path: .windows-preflight-service
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Materialize diagnostics outside the source checkout
-        if: matrix.check == 'Test' && steps.source.outputs.diagnostic == 'true'
-        shell: pwsh
-        run: |
-          $destination = Join-Path $env:RUNNER_TEMP 'windows-preflight-diagnostic'
-          New-Item -ItemType Directory -Path "$destination/artifacts" -Force | Out-Null
-          $env:GIT_MASTER = '1'
-          $serviceHead = git -C '.windows-preflight-service' rev-parse HEAD
-          if ($LASTEXITCODE -ne 0 -or $serviceHead -ne $env:GITHUB_SHA) {
-            throw 'Diagnostic service checkout does not match the run SHA.'
-          }
-          $serviceHead | Set-Content "$destination/artifacts/service-checkout-head.txt"
-          Copy-Item '.windows-preflight-service/diagnostics/windows/*' $destination -Recurse
-          Copy-Item '.windows-preflight-service/.github/workflows/windows-preflight.yml' "$destination/service-workflow.yml"
-          git -C '.windows-preflight-service' show '101e7e9fdb2c9dbd64d9721e14318ca66ecf4a32:.github/workflows/windows-preflight.yml' |
-            Set-Content "$destination/ordinary-workflow.yml" -Encoding utf8
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Check out the source commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -88,185 +36,95 @@ jobs:
           ref: ${{ steps.source.outputs.sha }}
           persist-credentials: false
 
+      - name: Verify clean product checkout
+        shell: python
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          GIT_MASTER: '1'
+        run: |
+          import os
+          import subprocess
+
+          head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          if head != os.environ['SOURCE_SHA'] or subprocess.check_output(['git', 'status', '--porcelain']):
+              raise SystemExit('Unexpected or dirty product checkout.')
+          print(f'Product SHA: {head}')
+
       - name: Install uv
-        if: matrix.check != 'Test' || steps.source.outputs.diagnostic == 'true'
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest
+          enable-cache: false
 
-      - name: Install uv for ordinary Test
-        if: matrix.check == 'Test' && steps.source.outputs.diagnostic != 'true'
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          version: latest
-          enable-cache: true
+      - name: Install test dependencies without the Kubernetes extra
+        run: uv sync --locked --python 3.13 --group dev
 
-      - name: Set up Python
-        run: uv python install ${{ matrix.python }}
-
-      - name: Install test dependencies
-        if: matrix.check == 'Test'
-        run: uv sync --group dev --extra claude-agent-sdk --extra telemetry
-
-      - name: Remove bundled Copilot CLI binary
-        if: matrix.check == 'Test' && steps.source.outputs.diagnostic != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          removed=$(find .venv -path '*/copilot/bin/copilot*' -print -delete)
-          if [ -n "$removed" ]; then
-            echo "Removed bundled CLI: $removed"
-          else
-            echo "No bundled CLI present (expected for the pure-Python Copilot SDK wheel)."
-          fi
-
-      - name: Run tests
-        if: matrix.check == 'Test' && steps.source.outputs.diagnostic != 'true'
-        timeout-minutes: 30
-        run: uv run pytest -p no:cacheprovider -n 4 --dist loadfile -m "not real_api and not install_scripts and not performance and not docker_integration"
-        env:
-          ANTHROPIC_API_KEY: sk-ant-test-fake-key-for-mocking
-          COPILOT_SKIP_CLI_DOWNLOAD: '1'
-
-      - name: Record diagnostic environment
-        if: matrix.check == 'Test' && steps.source.outputs.diagnostic == 'true'
-        shell: pwsh
-        timeout-minutes: 2
-        env:
-          DIAG_SOURCE_SHA: ${{ steps.source.outputs.sha }}
-          DIAG_SERVICE_SHA: ${{ github.sha }}
-          DIAG_WORKERS: ${{ steps.source.outputs.workers }}
-        run: |
-          $root = Join-Path $env:RUNNER_TEMP 'windows-preflight-diagnostic'
-          uv run python "$root/receipt.py"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Verify the diagnostic service on hosted Windows
-        id: hosted_smoke
-        if: matrix.check == 'Test' && steps.source.outputs.diagnostic == 'true'
-        timeout-minutes: 4
+      - name: Require each targeted test to pass
         shell: pwsh
         run: |
-          $env:GIT_MASTER = '1'
-          git fetch --no-tags --no-write-fetch-head origin 0844956c6d2244e4618cc09b6916d8f661f224a4
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $root = Join-Path $env:RUNNER_TEMP 'windows-preflight-diagnostic'
-          $env:PYTHONPATH = $root
-          $env:PYTHONDONTWRITEBYTECODE = '1'
-          $env:SMOKE_EXPORT_ROOT = "$root/smoke-published"
-          $env:SERVICE_WORKFLOW_CURRENT = "$root/service-workflow.yml"
-          $env:SERVICE_WORKFLOW_BASE = "$root/ordinary-workflow.yml"
-          Write-Host 'TARGETED_QA_PROFILE: oracle NEW + unresolved D14 tail; product E2 disabled; not full acceptance.'
-          $pytestArgs = @(
-            '-m', 'pytest', '-p', 'no:cacheprovider', "$root/smoke", "$root/hosted",
-            "--basetemp=$root/smoke-state", '-v',
-            "--ignore=$root/smoke/test_comparison.py",
-            "--ignore=$root/smoke/test_identity.py",
-            "--ignore=$root/smoke/test_launch_relations.py",
-            "--ignore=$root/smoke/test_long_capture.py",
-            "--ignore=$root/smoke/test_long_delivery.py",
-            "--ignore=$root/smoke/test_long_manifest.py",
-            "--ignore=$root/smoke/test_long_outcomes.py",
-            "--ignore=$root/smoke/test_long_receipts.py",
-            "--ignore=$root/smoke/test_observer.py"
-          )
-          & "$env:GITHUB_WORKSPACE/.venv/Scripts/python.exe" @pytestArgs
-          exit $LASTEXITCODE
+          @'
+          import contextlib
+          import importlib.util
+          import os
+          import sys
 
-      - name: Upload hosted smoke evidence
-        if: always() && matrix.check == 'Test' && steps.source.outputs.diagnostic == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-diagnostic-smoke-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ steps.hosted_smoke.outputs.paths }}
-          if-no-files-found: error
-          retention-days: 7
+          import pytest
 
-      - name: Run diagnostic tests with coverage
-        id: diagnostic_test
-        if: matrix.check == 'Test' && steps.source.outputs.diagnostic == 'true' && false
-        timeout-minutes: 20
-        shell: pwsh
-        env:
-          ANTHROPIC_API_KEY: sk-ant-test-fake-key-for-mocking
-          COPILOT_SKIP_CLI_DOWNLOAD: '1'
-          DIAG_WORKERS: ${{ steps.source.outputs.workers }}
-        run: |
-          $remaining = 1800 - ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0 - [double]$env:DIAG_JOB_START)
-          if ($remaining -lt 1440) {
-            throw 'Insufficient job budget for a full 20-minute Test and bounded finalization.'
+          if sys.platform != 'win32' or sys.version_info[:2] != (3, 13):
+              raise SystemExit('Expected native Windows Python 3.13.')
+          if importlib.util.find_spec('kr8s') is not None:
+              raise SystemExit('Expected the Kubernetes SDK to be absent.')
+
+          # Exact function selectors and their expected parameter counts.
+          required = {
+              'tests/test_engine/test_local_workspace_paths.py::test_windows_components': 4,
+              'tests/test_engine/test_local_workspace_paths.py::test_windows_invalid_paths': 11,
+              'tests/test_engine/test_local_workspace_paths.py::test_windows_root_case_collision': 1,
+              'tests/test_execution/test_local_process_scope.py::test_windows_nonbreakaway_job_cleans_redirected_descendant': 1,
+              'tests/test_execution/test_local_process_scope.py::test_repeated_cancellation_seals_without_resetting_budget': 1,
+              'tests/test_execution/test_kubernetes_lifecycle.py::test_repeated_cancel_during_stop': 1,
+              'tests/test_engine/test_kubernetes_api.py::test_missing_extra': 1,
+              'tests/test_engine/test_kubernetes_execution.py::test_offline_unused_profile_and_missing_extra': 1,
+              'tests/test_engine/test_kubernetes_execution.py::test_exit_three_routes_json_and_shares_workspace': 1,
+              'tests/test_integration/test_install_script_extras.py::TestInstallPs1Extras::test_combined_extras_are_accepted': 2,
+              'tests/test_integration/test_install_script_extras.py::TestInstallPs1Extras::test_an_unknown_extra_is_refused': 2,
+              'tests/test_integration/test_install_script_extras.py::TestInstallPs1Extras::test_service_reaches_the_final_install_requirement': 4,
           }
-          $env:DIAG_STEP_START = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0
-          uv run python "$env:RUNNER_TEMP/windows-preflight-diagnostic/supervisor.py"
+          collected = set()
+          passed = set()
+          failures = set()
+          output = sys.stdout
+
+          class Results:
+              def pytest_collection_finish(self, session):
+                  collected.update(item.nodeid for item in session.items)
+
+              def pytest_runtest_logreport(self, report):
+                  if report.when == 'call' and report.passed and not hasattr(report, 'wasxfail'):
+                      passed.add(report.nodeid)
+                  elif not report.passed or hasattr(report, 'wasxfail'):
+                      failures.add(report.nodeid)
+                  else:
+                      return
+                  print(f'{report.nodeid} {report.when} {report.outcome.upper()}', file=output, flush=True)
+
+          # Publish only node IDs and outcomes, never captured output or tracebacks.
+          with (
+              open(os.devnull, 'w') as discard,
+              contextlib.redirect_stdout(discard),
+              contextlib.redirect_stderr(discard),
+          ):
+              rc = pytest.main([
+                  '-p', 'no:cacheprovider', '-n', '0', '-vv',
+                  '-m', 'not real_api and not install_scripts and not performance '
+                  'and not docker_integration and not kubernetes_integration',
+                  *required,
+              ], plugins=[Results()])
+          print(f'pytest exit={int(rc)} collected={len(collected)} passed={len(passed)}')
+          if rc or failures or not collected or collected != passed:
+              raise SystemExit(1)
+          for selector, count in required.items():
+              if sum(node == selector or node.startswith(selector + '[') for node in collected) != count:
+                  raise SystemExit(f'Unexpected case count: {selector}')
+          '@ | uv run --no-sync python -
           exit $LASTEXITCODE
-
-      - name: Record diagnostic step outcome
-        if: always() && matrix.check == 'Test' && steps.source.outputs.diagnostic == 'true'
-        shell: pwsh
-        timeout-minutes: 1
-        env:
-          DIAG_STEP_OUTCOME: ${{ steps.diagnostic_test.outcome }}
-          DIAG_CANCELLED: ${{ job.status == 'cancelled' }}
-        run: |
-          $artifacts = "$env:RUNNER_TEMP/windows-preflight-diagnostic/artifacts"
-          New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
-          uv run python "$env:RUNNER_TEMP/windows-preflight-diagnostic/step_receipt.py"
-          exit $LASTEXITCODE
-
-      - name: Audit diagnostic evidence independently
-        id: audit
-        if: always() && matrix.check == 'Test' && steps.source.outputs.diagnostic == 'true'
-        timeout-minutes: 2
-        shell: pwsh
-        run: |
-          uv run python "$env:RUNNER_TEMP/windows-preflight-diagnostic/artifact_audit.py"
-          exit $LASTEXITCODE
-
-      - name: Upload diagnostic evidence
-        if: always() && matrix.check == 'Test' && steps.source.outputs.diagnostic == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-diagnostic-w${{ steps.source.outputs.workers }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ steps.audit.outputs.paths }}
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Install dependencies for install script tests
-        if: matrix.check == 'Install Scripts'
-        run: uv sync --group dev
-
-      - name: Run install script tests
-        if: matrix.check == 'Install Scripts'
-        timeout-minutes: 20
-        run: uv run pytest -p no:cacheprovider -n 0 -m install_scripts -v
-
-      - name: Install into an isolated tool sandbox
-        if: matrix.check == 'Web BG Smoke'
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/uv-tool-dir" "$RUNNER_TEMP/uv-tool-bin-dir"
-          export UV_TOOL_DIR="$RUNNER_TEMP/uv-tool-dir"
-          export UV_TOOL_BIN_DIR="$RUNNER_TEMP/uv-tool-bin-dir"
-          echo "UV_TOOL_DIR=$UV_TOOL_DIR" >> "$GITHUB_ENV"
-          echo "$UV_TOOL_BIN_DIR" >> "$GITHUB_PATH"
-          uv tool install .
-
-      - name: Verify the background launcher
-        if: matrix.check == 'Web BG Smoke'
-        timeout-minutes: 2
-        shell: bash
-        run: |
-          set -euo pipefail
-          status=0
-          output=$(conductor run examples/wait-smoke.yaml --web-bg 2>&1) || status=$?
-          printf '%s\n' "$output"
-          if [ "$status" -ne 0 ]; then
-            echo "::error::conductor run --web-bg exited with code $status"
-            exit "$status"
-          fi
-          if grep -Eiq 'already in use|dashboard never became reachable|did not report a run record' <<<"$output"; then
-            echo "::error::The background launcher reported a startup failure."
-            exit 1
-          fi
